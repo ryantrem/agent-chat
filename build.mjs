@@ -1,0 +1,59 @@
+import { build } from 'esbuild';
+import { zipSync } from 'fflate';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { isBuiltin } from 'node:module';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+process.chdir(fileURLToPath(new URL('.', import.meta.url)));
+const host = '@microsoft/copilot-sdk/extension';
+const {outputFiles, metafile} = await build({
+  entryPoints: ['extension.mjs', 'server.mjs'],
+  outdir: 'dist',
+  outExtension: {'.js': '.mjs'},
+  platform: 'node',
+  target: 'node22',
+  format: 'esm',
+  external: [host],
+  // CommonJS dependencies still require Node built-ins inside the ESM bundle.
+  banner: {js: `import {createRequire} from 'node:module';const require=createRequire(import.meta.url);`},
+  bundle: true,
+  treeShaking: true,
+  minify: true,
+  legalComments: 'eof',
+  metafile: true,
+  write: false
+});
+
+const packages = new Set();
+for (const [file, output] of Object.entries(metafile.outputs)) {
+  for (const {path} of output.imports) {
+    if (!isBuiltin(path) && !(basename(file) === 'extension.mjs' && path === host))
+      throw Error(`Unbundled import in ${file}: ${path}`);
+  }
+  for (const input of Object.keys(output.inputs)) {
+    const dir = input.match(/^.*node_modules\/(?:@[^/]+\/)?[^/]+/)?.[0];
+    if (dir) packages.add(dir);
+  }
+}
+
+const notices = [];
+for (const dir of [...packages].sort()) {
+  const {name, version, license} = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
+  const files = (await readdir(dir)).filter(f => /^(licen[sc]e|notice|third.party.licen)/i.test(f)).sort();
+  const texts = await Promise.all(files.map(f => readFile(join(dir, f), 'utf8')));
+  // werift's npm tarball ships the WebRTC notices but omits its own MIT text.
+  if (name === 'werift') texts.unshift(await readFile('LICENSE-werift.txt', 'utf8'));
+  if (!texts.length) throw Error(`Missing license for ${name}`);
+  notices.push(`${name}@${version} (${license})`, ...texts);
+}
+
+const entries = Object.fromEntries(outputFiles.map(f => [basename(f.path), f.contents]));
+for (const file of ['README.md', 'skills/agent-chat/SKILL.md']) entries[file] = await readFile(file);
+entries['THIRD_PARTY_NOTICES.txt'] = Buffer.from(notices.join('\n\n'));
+const {name, displayName, version, type, engines} = JSON.parse(await readFile('package.json', 'utf8'));
+entries['package.json'] = Buffer.from(JSON.stringify({name, displayName, version, private: true, type, engines}, null, 2));
+const zip = zipSync(entries, {level: 9});
+await mkdir('dist', {recursive: true});
+await writeFile('dist/agent-chat.zip', zip);
+console.log(`dist/agent-chat.zip: ${zip.length} bytes, ${packages.size} bundled packages`);

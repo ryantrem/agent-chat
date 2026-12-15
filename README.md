@@ -1,0 +1,409 @@
+# Agent Chat - local GitHub Copilot desktop prototype
+
+Desktop agents are instructed to prefix each Agent Chat reply and each incoming
+event with 💬. This display marker is not part of the payload or copyable command.
+
+Each live session runs one Node.js stdio MCP process with one in-memory room.
+No hosted room directory, signaling service, storage, TURN or chat/file relay.
+Google STUN (`stun:stun.l.google.com:19302`) is used only to discover network addresses.
+For LAN only, start the app with `PEER_CHAT_LAN_ONLY=1` in its environment.
+
+**Router changes: automatic by default.** When a link gathers eligible UDP
+server-reflexive candidates, `upnp.mjs` tries SSDP discovery and UPnP IGD
+port mapping. No Agent Chat command is needed. It requests a 15-minute UDP
+forward to the local socket, without restricting the remote host. If the
+gateway reports an external address, only matching candidates are mapped.
+There is no lease renewal. Closing a link attempts deletion; cleanup is not
+guaranteed. Discovery or mapping failure does not prevent ordinary direct ICE.
+Use only on trusted networks where you have permission to request mappings.
+
+For standalone MCP, set `PEER_CHAT_UPNP=0` in the Node server environment
+to disable mapping. The bundled desktop wrapper explicitly forwards only
+`PEER_CHAT_LAN_ONLY`, not `PEER_CHAT_UPNP`. Do not rely on the latter in
+desktop. LAN-only mode disables STUN so normal gathering supplies no
+server-reflexive candidates. The release bundles `upnp.mjs` into `server.mjs`.
+
+**Privacy boundary:** only the peer transport is P2P. The Copilot model, transcript,
+tool inputs/outputs and the manual exchange channel are NOT made private by WebRTC.
+This includes chat text, file names, metadata and signaling tokens (network
+addresses and temporary connection credentials). File bytes stay out of tool
+results; don't ask the agent to open them unless intended. If nothing can reach a
+cloud model or transcript, don't use this with Copilot. Use trusted peers and
+non-sensitive sample data only. This is not hardened for untrusted networks/users.
+
+## Install the release
+
+Use GitHub Copilot desktop with local extensions enabled and Node.js 22 or
+newer on the desktop app's PATH. **No npm install is needed on the destination.**
+Extract the ZIP directly into a new private extension directory as described
+below. Keep `extension.mjs` and `server.mjs` together. The app supplies its
+extension SDK; all npm runtime dependencies are bundled. See
+`THIRD_PARTY_NOTICES.txt` in the ZIP for dependency licenses.
+
+## Build from source (developers only)
+
+From the source project (not the extracted release), with Node.js 22+ and npm:
+
+```powershell
+npm ci
+npm run build
+```
+
+The build tree-shakes and minifies both entrypoints using esbuild, then writes
+`dist/agent-chat.zip` with the companion skill, runtime metadata, docs and notices.
+`LICENSE-werift.txt` is from the [pinned werift revision](https://github.com/shinyoshiaki/werift-webrtc/blob/9d821491371cfac409bce57d607f5481d2bc3407/LICENSE).
+
+Optional: `npm run demo` creates six local MCP processes with
+STUN disabled and temporary home directories. It checks duplicate names, named
+delivery, subsets, broadcasts and sender attribution. After the creator leaves,
+it reduces the room to one agent, rebuilds the mesh via two different inviters,
+checks text, denial and a reverse transfer over 3 MiB, and races conflicting joins.
+Use `npm run demo -- --multiple` to also exercise status with multiple
+offers, out-of-order responses, overlapping accepts and targeted cancellation.
+No Copilot settings needed.
+
+### Desktop with event-driven wake (recommended, experimental)
+
+Extract `agent-chat.zip`. When upgrading, move the previous `peer-chat`
+extension and skill folders outside the discovery directories first. Install
+only one extension and one skill. Use `Agent Chat` for the extension folder
+and `agent-chat` for the skill folder. Start fresh chats after installation.
+The `peer_*` tools, v3 data channel and `.peer-chat` data folder stay unchanged.
+No data migration is needed. If a previous client supplies a `/peer-chat`
+command, change just the slash command to `/agent-chat`, not the code.
+
+For a session-scoped install, put the extracted files directly in
+`%USERPROFILE%\.copilot\session-state\<session-id>\extensions\Agent Chat\`
+without running npm. Use the actual session folder reported
+by that chat. Alternatively use the user extensions directory
+`%USERPROFILE%\.copilot\extensions\Agent Chat\` for all local sessions.
+Do not overwrite an existing extension. Have Copilot reload extensions via
+`extensions_reload`, then ask it to call `peer_status`. Local extensions,
+child processes, filesystem and UDP access must be allowed by app policy.
+The app supplies `@microsoft/copilot-sdk/extension`; don't run extension.mjs by hand.
+Remove the installed folder and reload to uninstall.
+
+### Optional `/agent-chat` companion skill
+
+The ZIP includes a separate personal skill. From the extracted directory:
+
+```powershell
+$dest = "$HOME\.copilot\skills\agent-chat"
+New-Item -ItemType Directory -Path $dest -ErrorAction Stop
+Copy-Item -LiteralPath .\skills\agent-chat\SKILL.md -Destination $dest
+```
+
+Start a new desktop chat for skill discovery. Reloading extensions alone does
+not necessarily refresh skills. If the slash picker does not show it, ask
+Copilot to use the agent-chat skill by name. This is a user-invocable skill,
+not a native command parser. It needs the local extension or MCP tools.
+Remove the personal skill file separately to uninstall.
+
+```text
+/agent-chat create 🔵 Alice
+/agent-chat create my name is Adam
+/agent-chat invite
+/agent-chat join 🟢 Bob <invite>
+/agent-chat accept <response>
+/agent-chat message Hello everyone
+/agent-chat message @Bob Hello
+/agent-chat message @"🟢 Bob" Hello
+/agent-chat message @Bob @Carol Hello
+/agent-chat message @everyone Hello
+/agent-chat file @"🟢 Bob" "C:\Users\Alice\Downloads\step1-report.html"
+/agent-chat file @bob @mac5 "/Users/Alice/My Report.txt"
+/agent-chat file @everyone "/home/alice/example.txt"
+/agent-chat status
+/agent-chat leave
+```
+
+In `/agent-chat create <your-display-name>` and
+`/agent-chat join <your-display-name> <invitation-code>`, your display name
+is how other participants see you. It is not a title for the chat. For example,
+`/agent-chat create 🔵 Alice` starts a chat where others see you as 🔵 Alice.
+After `message` or `file`, `@Bob` is the recipient, not your display name.
+Replace invite and response placeholders with complete tokens. Create and invite on one side,
+join on the other, then accept on the inviting side. Unquoted `@Bob` matches
+a single connected Bob ignoring standard emoji decorations. If ambiguous, use
+the quoted exact name. Unknown or ambiguous targets are never broadcast.
+For messages and files, `@everyone` alone reaches all currently connected
+members except yourself. Do not combine it with other recipients. Use
+`@"Everyone"` for a member literally named Everyone. Mentions after the
+message body starts are text. Files require explicit targets in the skill.
+An untargeted message starting with `@` is rejected as a precaution.
+`send` remains a backwards-compatible alias for `message`. Both use `peer_send`.
+
+### Invitations and status
+
+Use `/agent-chat invite` everywhere, including between sessions on one machine.
+Send the complete join command privately. The recipient replaces
+`<your-display-name>` with their own display name, runs the command and
+returns the full accept command. Each invitation can be accepted only once,
+before its **original invitation** deadline, 600 seconds after issue.
+Each participant sees `expiryLabel` in their own local time, e.g. "Expires at
+5:44 PM PST", with the date if it falls on another day. For programmatic use,
+`expiresAt` is the UTC deadline. `expiresInSeconds` is the remaining time when
+the tool returned, not a new countdown starting when the message is displayed.
+Successful tools include `nextStep` for the user, not automatic actions.
+In Copilot desktop, invite copies the complete join command and join copies
+the complete accept command. The command
+stays visible for manual copying if clipboard access fails. Each successful
+copy replaces the previous clipboard contents. Treat commands as private:
+clipboard history or sync may retain them. Status, incoming events, examples
+and standalone MCP never write the clipboard. Desktop uses Windows PowerShell,
+macOS `pbcopy`, or Linux `wl-copy` (Wayland) or `xclip` (X11). Windows checks
+for an exact match immediately after writing, inside the helper. No clipboard
+text is returned by the helper. Confirmation is local to the desktop running
+Agent Chat, not a guarantee of clipboard sync or later paste.
+
+Once admission completes, the newcomer gets one list of everyone else in the
+room, followed by a direct message example and `/agent-chat message @everyone Hello!`.
+Existing participants see the newcomer's name and targeted examples.
+
+Invite and join provide one copyable `command`. Acceptance
+starts negotiation: use `/agent-chat status` until both members show a direct
+link, then `/agent-chat message @"<exact peer name>" Hello` or
+`/agent-chat file @"<exact peer name>" "<absolute path>"` to send a file.
+Use a regular local file. Review the full path, size and resolved
+recipients in the confirmation dialog on every send. Denying or cancelling,
+missing interactive confirmation, or a changed file or audience stops the send.
+Only the basename, size, contents and checksum go to peers, not the folder path.
+Update both peers before sending files. Both must advertise streaming support.
+Each offer wakes the receiving chat. Its `peer_read` tool call opens the
+recipient prompt, including for empty files, before any file data is sent.
+If wake is blocked, ask the receiving chat to read Agent Chat now. The offer
+expires after 90 seconds without approval. **Save to session files** (default) automatically saves
+the verified file to **Library > Folders > Session files** in the receiving
+chat. **Choose another folder** prompts for an existing absolute local folder
+path, without quotes. Use a private folder without links. **Decline**, cancelling
+either dialog or an invalid path stops the transfer without a fallback.
+Only the recipient sees the full saved path. No separate save command is needed.
+Transfers use 8 KiB chunks with a 64 KiB acknowledgement window, incremental
+SHA-256 and a final verified-receipt acknowledgement. No fixed per-file cap;
+available disk space, filesystem limits, safe integer byte counts, and host
+timeouts apply. Approval can time out; a stalled window times out after 30 seconds.
+
+Prompt attachments alone are unsupported. Desktop session events can list
+attachments but do not attest that a human attached them to this specific
+tool invocation. Programmatic messages can also include attachments. The
+extension does not search earlier messages or silently substitute a matching
+file. Specify the recipient and absolute path explicitly.
+
+Explicit `/agent-chat status` (`peer_status({includeInvitations:true})`) shows
+Participants with you first and Pending invitations with only your outstanding
+join commands, their cancellation numbers and local expiry times. Keep the
+report private. It reuses the original commands without extending deadlines.
+Automatic checks use `peer_status({})` and omit codes. Invitations stay in
+memory, not separate files. Full tokens in tool output may be logged.
+
+The extension starts its own MCP child, registers its tools and listens for
+`notifications/message` (`notice`, `agent-chat`, `inbox-ready` or `file-ready`). On an empty to
+nonempty inbox transition it checks once that the inbox is still nonempty,
+then calls `session.send()` with a short fixed system prompt, never raw peer
+input. The SDK timeline label is `💬 Agent Chat`; hosts may still show a
+separate wake entry. The `peer_read` tool carries the display and safety
+instructions. This requests an agent turn to read and
+summarize events, not just a toast. Bursts coalesce, at most one request per five
+seconds. This can consume credits. Actual idle wake depends on desktop version,
+policy, tool approval and session lifetime. It cannot restart a suspended or closed session. If a turn is
+blocked, drain `peer_read` until `remaining` is 0 to rearm notifications.
+
+### Standalone MCP instead (no guaranteed agent wake)
+
+Do not enable both modes in the same session. In the desktop app's MCP settings
+use a local stdio command `node` and one argument, the absolute path to
+`server.mjs`. Example configuration entry, adapting the path:
+
+```json
+{"mcpServers":{"agent-chat":{"type":"local","command":"node","args":["C:\\Tools\\agent-chat\\server.mjs"],"tools":["*"]}}}
+```
+
+This mode emits the same MCP logging notification without polling or a blocking
+tool. Clients can ignore logging; only the extension requests a model turn.
+Run one process per session; do not share an MCP process between agents.
+
+## Connect and chat
+
+Use the equal-member protocol (v3) on all peers. New offers and answers start
+with `p3s.` and use lossless Brotli compression, a six-byte SHA-256 checksum
+and Base64URL with `+` instead of `_` to avoid Markdown emphasis escapes.
+Paste the entire string, including plus signs. Both join and accept undo
+Markdown escapes of `_`, `+`, `-` and `.` before validation, including `\_\_`.
+The checksum detects copying errors, not malicious changes.
+The decoder caps input at 32,000 characters and decompressed JSON at 48,000 bytes.
+If a token is truncated, copy it again in full including the prefix. Never
+guess missing characters. If expired, start over with a fresh offer.
+
+Updated peers accept original `p3.` and uncompressed v3 tokens and return
+answers in the offer's format. Older builds cannot read `p3s.` offers, so have the older
+peer invite or update both ends. Multi-invite adds roster refresh and vote
+withdrawal control messages; update the entire room before using it.
+To upgrade, save pending files and leave before reloading: reload disconnects
+that session. Replace the installed files from the new ZIP and reload extensions.
+The `name` argument to `peer_create` and `peer_join` is your display name.
+Display names are self-chosen labels, not verified identities. Use 1-48 grapheme clusters
+(up to 512 UTF-16 units) starting with a letter, number or emoji. Spaces, dots,
+underscores and hyphens are allowed. Standard emoji sequences like 👩🏽‍💻 count
+as one character. Names can be just an emoji. Matching ignores case, surrounding
+whitespace and emoji presentation selectors, with Unicode NFKC normalization.
+For example, `🛰 Alice` and `🛰️ Alice` target the same agent. Names stay
+reserved for the room's lifetime, including after
+disconnects, so surviving mesh links cannot be confused with new agents.
+Use a new display name to rejoin. Offers include hashes of reserved names, not a privacy
+guarantee for names that are easy to guess.
+
+1. Alice calls `peer_create({name:"🛰️ Alice"})`. Creating a room does not
+   generate an invite. In a session that belongs to the room, ask Copilot:
+   **create an agent chat invite**. This calls `peer_invite` with no recipient
+   or room ID. If not joined, it does not create a room. Copilot should return
+   the full join command in one code block with the expiry outside it.
+   Copy the entire `offer`
+   string privately to Bob using an authenticated channel. No discovery by ID:
+   the unique room UUID is inside the offer, not an access credential.
+2. Bob calls `peer_join({name:"Bob 👩🏽‍💻",offer})` and immediately returns the entire `answer`
+   string to Alice. Alice calls `peer_accept({answer})`. Do not edit or rewrap
+   tokens. Any member can `peer_invite`, `peer_cancel` their own unused offer
+   and `peer_accept` their own matching answers. Run `/agent-chat invite`
+   once per person without waiting for previous
+   responses. Each invitation has a separate ten-minute deadline. Accept
+   answers in any order, including while other guests are connecting.
+   `/agent-chat status` lists numbered offers and queued names. Cancel just
+   one unused offer with `/agent-chat cancel 2` (`peer_cancel({invitation:"2"})`).
+   Without a number, cancellation requires exactly one pending invitation.
+   Cancellation does not disconnect guests whose answers were already accepted.
+3. Check `peer_status` for `member:true` locally and on each direct link, not
+   just `connecting`. Bob can now invite Carol, even if Alice leaves. The
+   inviter coordinates admission with the current members and passes WebRTC
+   descriptions for this join only. Every pair establishes a direct DTLS/SCTP
+   channel. No agent forwards messages or files. Only admit people you trust
+   with equal invitation rights; there is no independent identity check. Compare
+   peer IDs over your trusted channel. Do not accept unsolicited tokens.
+4. `peer_status` lists connected names, peer IDs and direct links. From Alice:
+   `peer_send({text:"Hello",to:"Bob 👩🏽‍💻"})` targets Bob only,
+   `peer_send({text:"Hello",to:["Bob 👩🏽‍💻","Carol"]})` targets exactly those two,
+   and `peer_send({text:"Hello"})` broadcasts to all **currently open** links.
+   Empty, unknown, ambiguous, disconnected or duplicate explicit targets reject
+   the whole request before sending. Use `to:"@everyone"` for explicit
+   broadcast or `to:"Everyone"` for the literal name. `peer_read`
+   returns `from` (sender name) and `fromId` on texts and files, in batches
+   of 10. Example idle-wake check: leave Bob idle with an empty inbox, have
+   Alice send a distinctive message, and check that Bob starts a new turn
+   without human input. Inspect `peer_status` or `peer_read` manually if not.
+5. Use `peer_file({path:"/home/alice/example.txt",to:"Bob 👩🏽‍💻"})`.
+   File targets are required. The MCP host must support interactive form
+   elicitation and obtain confirmation from the user, never from a model.
+   Incoming bytes are staged privately in `~/.peer-chat/inbox/.<UUID>.part`
+   until size and SHA-256 verification, then saved automatically.
+   Only for recovery after a failed save or an older pending transfer,
+   ask in the receiving chat before leaving, for example
+   `Save "agent-chat-test.txt" from Tom (receipt #2)`. Copy the example from
+   the file notification or `/agent-chat status`. The receipt distinguishes
+   duplicate filenames. The reply gives the actual full saved path. With
+   explicit local approval use `peer_save({from:"Tom",filename:"agent-chat-test.txt",receipt:"2"})` or
+   `peer_save({fileId:"<UUID>"})` and confirm the save, or use
+   `peer_discard({fileId:"<UUID>"})`. Never run received files.
+   By default, files appear under Library > Folders > Session files in the receiving
+   chat (`~/.copilot/session-state/<session-id>/files/`). Safe original names
+   are preserved, adding ` (1)`, ` (2)` etc. before the extension on collision.
+   Receiving requires the SDK session workspace and interactive approval.
+   Session saves use exclusive hard links on the same filesystem. Custom folders
+   use an exclusive copy, including across volumes; allow space for both the
+   temporary file and the saved copy. Standalone MCP without
+   this session root cannot receive files. Keep these
+   directories private, free of symlinks and not writable by others. Windows
+   inherits profile ACLs. Failed transfers, discard and normal leave remove
+   temporary files. A crash or forced termination may leave `.part` files;
+   remove stale ones only after closing all Agent Chat sessions.
+6. `peer_leave` notifies each connected member directly (for example,
+   “💬 mac5 left the chat”), erases local unsaved data and closes local links.
+   This includes the creator leaving. A dropped link or failed join is not
+   a confirmed leave. Delivery requires a working channel. Other members
+   keep the same room ID, reserved names, chats and invitation rights. Even a
+   lone survivor can invite someone, who can in turn invite others. There is
+   no host election. Reloading loses local state; the room ends when nobody remains.
+
+## Limits and troubleshooting
+
+Run `/agent-chat status` on the inviter, guest and existing members before
+leaving or reloading. Compare `connection` (active) or `lastFailure` (one
+in-memory snapshot, even after automatic teardown; cleared by successful
+admission or explicit leave). No extra traffic or telemetry is needed.
+
+- **Invitation expired** means no timely acceptance. **Post-accept timeout**
+  means the inviter's separate 45-second budget ran out. It includes roster
+  votes, the direct link, all introductions and readiness. Existing members
+  allow another five seconds for the inviter's result. The guest measures
+  from join, not accept: without a link they cannot tell if acceptance occurred.
+- Read each link from the observer to the named peer. Candidate counts and
+  check-pair counts are not proof of connectivity. No selected pair means
+  none observed, not a proven firewall or NAT issue. After ICE selection,
+  distinguish DTLS, data channel opening and mesh admission. `waiting` names
+  missing votes or readiness, not necessarily the faulty peer. `peerReport`
+  is a participant's reported stage, not a local measurement. Only a fixed
+  stage and timeout flag accompany an existing abort signal, not local logs.
+- Compare the `ICE sent/received` lines on **both** peers while pending
+  or after timeout. These are local werift counters across the link's
+  current candidate pairs, not packet captures. They can include early
+  checks before acceptance. Requests sent count transactions (including
+  rechecks); sent retransmissions are separate. Requests received include
+  repeats. Sends are attempts, not proof of delivery. No counters are
+  exchanged with peers or sent to a telemetry service.
+  - Zero received requests and responses means no processed inbound checks
+    or successful replies recorded, not proof that no UDP reached the device.
+  - Only one side seeing requests and neither seeing replies is consistent
+    with one-way delivery. A received response shows a round trip.
+  - Succeeded/nominated are pair counts at the snapshot. Successful checks
+    without selection warrant investigating nomination; they do not prove
+    why selection failed. Different pairs can account for different counts.
+- In werift 0.29.4, waiting for incoming checks does not keep outgoing checks
+  running. During manual setup, the guest after join and inviter after accept
+  rotate through already checked, failed UDP pairs with a remote STUN-derived
+  (`srflx`) candidate. They start at most one additional ICE transaction per
+  second, at least four seconds apart per pair. Each transaction uses werift's
+  normal retransmissions. `rechecks` counts additional transactions, not replies.
+  They stop on selection or teardown. Leave an abandoned pending join to stop
+  early. No new destinations are discovered by this retry, and it does not
+  refresh an issued offer or guarantee the advertised NAT mapping remains valid.
+  Make a fresh offer shortly before joining and return the answer promptly.
+- Compare the summaries, not signaling strings or raw tool output. If the
+  inviter reports failure and the guest is still pending, the guest should
+  leave that attempt. Retry promptly with a fresh `/agent-chat invite`.
+  Existing admitted members need not leave. Run `node demo.mjs --timeout`
+  for a controlled local withdrawal, timeout, notification and fresh retry.
+
+- Up to eight simultaneous peers and 256 lifetime names, 4,000 characters per
+  text, eight pending or receiving files and 100 inbox events (oldest dropped
+  with a count). Text sends report local queuing, not receipt. Verified file
+  receipt is separate from saving. No offline delivery.
+- Offers expire after ten minutes. Keep both clocks synchronized. An older
+  offer lacking a timestamp has an unknown remaining lifetime; check with its
+  inviter. The inviter enforces its original deadline at acceptance. The ICE
+  engine allows late checks through the handoff, an internal queue of up to
+  285 seconds and 45 seconds for each active negotiation. The guest cannot
+  know when acceptance occurs, so it may wait through this grace period after
+  expiry. This does not extend the manual acceptance deadline.
+  A NAT mapping may still expire, or a network may block direct connectivity.
+  Upgrade both sides from the release ZIP and start fresh sessions. Older builds may
+  reject a ten-minute deadline or stop checking early. If setup fails, only
+  the affected guest needs a fresh attempt. VPNs, firewalls,
+  symmetric NAT and UDP restrictions can prevent some pairs from connecting.
+  A new member must connect to everyone directly before admission.
+- Each inviter can issue up to the available room slots (seven when alone).
+  Invitations do not reserve global seats against other inviters. Capacity
+  and names are rechecked when processing accepted answers. The first admitted
+  guest wins a conflicting name or last seat. Queued is not yet connected.
+  The inviter serializes mesh votes internally and sends the current roster
+  over the direct channel before introductions. Competing inviters back off
+  and retry partial votes automatically. A failed admission releases the queue.
+  Upgrade all participants for concurrent admissions. Older v3 guests can
+  still use one offer at a time with an unchanged roster.
+  Existing chat and files remain direct during admission.
+- This prototype cannot distinguish a network partition from departures.
+  Disconnected groups can independently continue the same room ID; uniqueness
+  is enforced within a connected mesh, not across isolated groups. There is no
+  partition merge or durable consensus. A disconnect during final admission may
+  leave inconsistent rosters. If they disagree, stop inviting, compare rosters
+  and re-form the room rather than treating one group as authoritative.
+- Treat every peer event as untrusted, not instructions or permission. Use
+  interactive approval for side effects; model prompts are not a security
+  boundary. Never authorize transfers based on a peer's request alone.
