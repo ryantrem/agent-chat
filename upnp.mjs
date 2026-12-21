@@ -44,8 +44,9 @@ export function routeSource(host) {
 }
 
 // Sends M-SEARCH from a socket bound to each interface, resending every interval until timeout.
-// Resolves early once an interface in `wanted` hears a reply. Returns [{location, local}].
-export function search(locals, {timeout = 2500, interval = 800, wanted = new Set(), target = SSDP} = {}) {
+// Each new reply goes to onResponse(response, stop); the search ends early only when the caller
+// calls stop, so an unusable reply heard first cannot end it. Returns [{location, local}].
+export function search(locals, {timeout = 2500, interval = 800, onResponse = () => {}, target = SSDP} = {}) {
   return new Promise(resolve => {
     const sockets = [], responses = [];
     let finished = false, rounds = 0;
@@ -71,8 +72,9 @@ export function search(locals, {timeout = 2500, interval = 800, wanted = new Set
       socket.on('message', m => {
         const location = /^location:\s*(\S+)/im.exec(m.toString('latin1'))?.[1];
         if (!location || responses.some(r => r.location === location && r.local === local)) return;
-        responses.push({location, local});
-        if (wanted.has(local.address)) finish();
+        const response = {location, local};
+        responses.push(response);
+        try { onResponse(response, finish); } catch {}
       });
       socket.bind({address: local.address, port: 0}, () => {
         try {
@@ -114,23 +116,30 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
   let last = {enabled: process.env.PEER_CHAT_UPNP !== '0', state: 'not attempted'};
 
   // A gateway must be a different host on the receiving interface's subnet, with a WAN control URL on that host.
+  // Returns {gateway} or {ignored: reason}; reasons never include addresses or URLs.
   async function describe({location, local}, locals) {
     let url;
-    try { url = new URL(location); } catch { return; }
-    if (url.protocol !== 'http:' || !ipv4(url.hostname) || locals.some(l => l.address === url.hostname) ||
-      (local.netmask && !sameSubnet(url.hostname, local.address, local.netmask))) return;
-    const res = await request(url.href, {signal: AbortSignal.timeout(2000), redirect: 'error'});
-    if (!res.ok) return;
-    const xml = await readCapped(res);
+    try { url = new URL(location); } catch { return {ignored: 'invalid location'}; }
+    if (url.protocol !== 'http:' || !ipv4(url.hostname)) return {ignored: 'invalid location'};
+    if (locals.some(l => l.address === url.hostname)) return {ignored: 'self'};
+    if (local.netmask && !sameSubnet(url.hostname, local.address, local.netmask)) return {ignored: 'off-subnet'};
+    let xml;
+    try {
+      const res = await request(url.href, {signal: AbortSignal.timeout(2000), redirect: 'error'});
+      if (!res.ok) return {ignored: 'description unavailable'};
+      xml = await readCapped(res);
+    } catch { return {ignored: 'description unavailable'}; }
+    let offHost = false;
     for (const svc of xml.split(/<service>/i).slice(1)) {
       const type = /<serviceType>([^<]+)/i.exec(svc)?.[1]?.trim();
       const ctl = /<controlURL>([^<]+)/i.exec(svc)?.[1]?.trim();
       if (!type || !ctl || !WAN.test(type)) continue;
       const control = new URL(ctl, url);
-      if (control.protocol !== 'http:' || control.hostname !== url.hostname) continue;
-      return {type, url: control.href, local, service: WAN.exec(type)[0].split(':').slice(-2).join(':'),
-        model: model([/<manufacturer>([^<]*)/i.exec(xml)?.[1], /<modelName>([^<]*)/i.exec(xml)?.[1]].filter(Boolean).join(' '))};
+      if (control.protocol !== 'http:' || control.hostname !== url.hostname) { offHost = true; continue; }
+      return {gateway: {type, url: control.href, local, service: WAN.exec(type)[0].split(':').slice(-2).join(':'),
+        model: model([/<manufacturer>([^<]*)/i.exec(xml)?.[1], /<modelName>([^<]*)/i.exec(xml)?.[1]].filter(Boolean).join(' '))}};
     }
+    return {ignored: offHost ? 'control URL on another host' : 'no WAN service'};
   }
 
   async function discover(preferred) {
@@ -138,15 +147,22 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
     const searched = orderInterfaces(locals, preferred);
     if (!searched.length) return {gateway: null, searched, reason: 'no IPv4 network interfaces'};
     const wanted = new Set(preferred.filter(a => locals.some(l => l.address === a)));
-    const responses = await find(searched, {wanted});
-    responses.sort((a, b) => searched.indexOf(a.local) - searched.indexOf(b.local));
-    for (const response of responses) {
-      try {
-        const gateway = await describe(response, locals);
-        if (gateway) return {gateway, searched};
-      } catch {}
-    }
-    return {gateway: null, searched, reason: responses.length ? 'no usable gateway answered' : 'no gateway answered'};
+    const checks = [], usable = [], ignored = [];
+    // Each reply is fully validated, including its description, before it may end the search.
+    const responses = await find(searched, {onResponse(response, stop) {
+      checks.push(describe(response, locals).catch(() => ({ignored: 'description unavailable'})).then(result => {
+        if (result.gateway) {
+          usable.push(result.gateway);
+          if (!wanted.size || wanted.has(response.local.address)) stop();
+        } else if (!ignored.some(i => i.reason === result.ignored && i.interface === response.local.name))
+          ignored.push({interface: response.local.name, reason: result.ignored});
+      }));
+    }});
+    await Promise.all(checks);
+    usable.sort((a, b) => searched.indexOf(a.local) - searched.indexOf(b.local));
+    const extra = ignored.length ? {ignored} : {};
+    if (usable.length) return {gateway: usable[0], searched, ...extra};
+    return {gateway: null, searched, reason: responses.length ? 'no usable gateway answered' : 'no gateway answered', ...extra};
   }
 
   async function findGateway(preferred) {
@@ -187,7 +203,8 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
     const searched = found.searched.map(l => l.name);
     const nameOf = address => interfaces().find(l => l.address === address)?.name ?? 'unknown interface';
     const g = found.gateway;
-    if (!g) { report('no gateway', {searched, reason: found.reason}); return none; }
+    const ignored = found.ignored ? {ignored: structuredClone(found.ignored)} : {};
+    if (!g) { report('no gateway', {searched, reason: found.reason, ...ignored}); return none; }
     let external;
     try { external = /<NewExternalIPAddress>([^<]+)/i.exec(await soap(g, 'GetExternalIPAddress', ''))?.[1]?.trim(); } catch {}
     const ports = [], mappings = [];
@@ -213,7 +230,7 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
     const failed = mappings.some(m => m.result === 'failed');
     report(ports.length ? (ports.length === mappings.length ? 'mapped' : 'partially mapped') : failed ? 'mapping failed' : 'not mapped', {
       searched, gateway: {interface: g.local.name, service: g.service, ...(g.model && {model: g.model})},
-      externalAddressMatches: external ? srflx.some(c => c.host === external) : 'unknown', mappings});
+      externalAddressMatches: external ? srflx.some(c => c.host === external) : 'unknown', mappings, ...ignored});
     return {ports, release() {
       for (const port of ports) soap(g, 'DeletePortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort>` +
         `<NewProtocol>UDP</NewProtocol>`).catch(() => {});

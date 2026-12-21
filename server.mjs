@@ -120,6 +120,10 @@ function statusMarkdown(result) {
   ].join('\n\n');
 }
 function upnpSummary(u) {
+  const ignored = u.ignored?.length ? `; ignored: ${u.ignored.map(i => `${i.reason} (${i.interface})`).join(', ')}` : '';
+  return upnpState(u) + ignored;
+}
+function upnpState(u) {
   if (!u.enabled) return 'Disabled';
   if (u.state === 'not attempted') return 'Not checked yet (checked when an invitation or join is created)';
   if (u.state === 'no gateway') return `No gateway found${u.searched?.length ? ` (searched ${u.searched.join(', ')})` : ''}`;

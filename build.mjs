@@ -53,7 +53,9 @@ for (const file of ['README.md', 'skills/agent-chat/SKILL.md']) entries[file] = 
 entries['THIRD_PARTY_NOTICES.txt'] = Buffer.from(notices.join('\n\n'));
 const {name, displayName, version, type, engines} = JSON.parse(await readFile('package.json', 'utf8'));
 entries['package.json'] = Buffer.from(JSON.stringify({name, displayName, version, private: true, type, engines}, null, 2));
-const zip = zipSync(entries, {level: 9});
+// Fixed entry times make rebuilds of the same source byte-identical. DOS times store local date
+// components, so build the date from local components to get the same bytes in every time zone.
+const zip = zipSync(entries, {level: 9, mtime: new Date(2026, 0, 1)});
 await mkdir('dist', {recursive: true});
 await writeFile('dist/agent-chat.zip', zip);
 console.log(`dist/agent-chat.zip: ${zip.length} bytes, ${packages.size} bundled packages`);

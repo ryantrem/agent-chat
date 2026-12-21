@@ -22,13 +22,18 @@ Discovery sends the SSDP search from a socket bound to each IPv4 interface,
 starting with the interfaces behind the ICE sockets, resends it, and waits up
 to 2.5 seconds without delaying the invitation. A gateway must be another host
 on the subnet of the interface that heard it, so a local hotspot or Hyper-V
-gateway service is ignored. Each port is mapped to the address of the
+gateway service is ignored. Every reply is fully checked, including its device
+description and that its control URL is on the same host, before it may end
+the search. An unusable reply heard first does not hide a router that answers
+later. Each port is mapped to the address of the
 interface that owns its ICE socket. Ports on other interfaces are skipped. A
 found gateway is cached for 10 minutes and a missing one for 30 seconds.
 `/agent-chat status` shows the latest result. `peer_status` includes it as
 `upnp`: the gateway interface, or the interfaces searched when there is no
-gateway, and each port's result (`mapped`, `skipped` or `failed` with the
-router's UPnP error code). It includes no addresses or URLs.
+gateway, each port's result (`mapped`, `skipped` or `failed` with the
+router's UPnP error code), and `ignored` replies with their reason (`self`,
+`off-subnet`, `no WAN service`, `control URL on another host`, `description
+unavailable` or `invalid location`). It includes no addresses or URLs.
 
 For standalone MCP, set `PEER_CHAT_UPNP=0` in the Node server environment
 to disable mapping. The bundled desktop wrapper explicitly forwards only

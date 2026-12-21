@@ -14,6 +14,19 @@ const description = `<root><device><manufacturer>TP-Link</manufacturer><modelNam
   <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></service>
 </serviceList></device></root>`;
 
+// Delivers replies in order like search(), one per tick, ending early only when discovery calls stop.
+async function deliver({onResponse}, replies) {
+  let stopped = false;
+  const heard = [];
+  for (const r of replies) {
+    if (stopped) break;
+    heard.push(r);
+    onResponse(r, () => { stopped = true; });
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  return heard;
+}
+
 function fakeRouter({failPort} = {}) {
   const calls = [];
   async function request(url, init = {}) {
@@ -36,14 +49,14 @@ test('maps only ICE sockets on the interface where the router answered, with per
     interfaces: () => locals,
     route: async () => '192.168.88.8',
     fetch: router.request,
-    async find(searched, {wanted}) {
-      searches.push({order: searched.map(l => l.name), wanted: [...wanted]});
-      return [
-        // This host's own gateway service and an off-subnet location are never used.
+    find(searched, options) {
+      searches.push(searched.map(l => l.name));
+      // This host's own gateway service and an off-subnet location are never used.
+      return deliver(options, [
         {location: 'http://192.168.88.8:2869/igd.xml', local: locals[2]},
         {location: 'http://10.9.9.9/desc.xml', local: locals[2]},
         {location: 'http://192.168.88.1:1900/desc.xml', local: locals[2]}
-      ];
+      ]);
     }
   });
   const mapping = await upnp.mapReflexive([
@@ -52,7 +65,7 @@ test('maps only ICE sockets on the interface where the router answered, with per
     srflx('0.0.0.0', 50002, 50003),
     srflx('172.26.240.1', 50004, 50005)
   ]);
-  assert.deepEqual(searches, [{order: ['Wi-Fi', 'vEthernet (Default Switch)', 'Local Area Connection* 10'], wanted: ['192.168.88.8', '172.26.240.1']}]);
+  assert.deepEqual(searches, [['Wi-Fi', 'vEthernet (Default Switch)', 'Local Area Connection* 10']]);
   assert.deepEqual(router.calls.filter(c => !c.action).map(c => c.url), ['http://192.168.88.1:1900/desc.xml'], 'only the router description is fetched');
   const adds = router.calls.filter(c => c.action?.endsWith('#AddPortMapping"'));
   assert.deepEqual(adds.map(c => [/<NewExternalPort>(\d+)/.exec(c.body)[1], /<NewInternalClient>([^<]+)/.exec(c.body)[1]]),
@@ -67,6 +80,7 @@ test('maps only ICE sockets on the interface where the router answered, with per
     [50003, 'Wi-Fi', 'failed', 718, 'ConflictInMappingEntry'],
     [50005, 'vEthernet (Default Switch)', 'skipped', undefined, undefined]
   ]);
+  assert.deepEqual(status.ignored, [{interface: 'Wi-Fi', reason: 'self'}, {interface: 'Wi-Fi', reason: 'off-subnet'}]);
   assert.doesNotMatch(JSON.stringify(status), /\d+\.\d+\.\d+\.\d+|https?:/, 'status has no addresses or URLs');
 
   mapping.release();
@@ -79,7 +93,7 @@ test('a missing gateway is reported and retried after a short negative cache', a
   const router = fakeRouter();
   const upnp = createUpnp({
     interfaces: () => locals, route: async () => '192.168.88.8', fetch: router.request, now: () => clock, negativeTtl: 30000,
-    async find() { searches++; return routerUp ? [{location: 'http://192.168.88.1:1900/desc.xml', local: locals[2]}] : []; }
+    find(searched, options) { searches++; return deliver(options, routerUp ? [{location: 'http://192.168.88.1:1900/desc.xml', local: locals[2]}] : []); }
   });
   const candidates = [srflx('192.168.88.8', 50000, 50001)];
   assert.equal(upnp.status().state, 'not attempted');
@@ -97,22 +111,49 @@ test('a missing gateway is reported and retried after a short negative cache', a
   assert.equal(upnp.status().state, 'mapped');
 });
 
-test('search binds to each interface and resends until a gateway answers', async () => {
+test('search resends, and only the caller stop ends it, so an earlier unusable reply does not', async () => {
   const responder = dgram.createSocket('udp4');
   let received = 0;
   responder.on('message', (m, from) => {
     assert.match(m.toString(), /^M-SEARCH \* HTTP\/1\.1\r\n[\s\S]*ST: urn:schemas-upnp-org:device:InternetGatewayDevice:/);
-    // Drop the first round to prove the retry.
-    if (++received > 2) responder.send('HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:5000/desc.xml\r\n\r\n', from.port, from.address);
+    // Drop the first round to prove the retry, then answer as the hotspot before the router.
+    if (++received <= 2) return;
+    responder.send('HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:2869/hotspot.xml\r\n\r\n', from.port, from.address);
+    setTimeout(() => responder.send('HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:5000/desc.xml\r\n\r\n', from.port, from.address), 100);
   });
   await new Promise(resolve => responder.bind(0, '127.0.0.1', resolve));
   try {
     const local = {name: 'loopback', address: '127.0.0.1', netmask: '255.0.0.0'};
     const started = Date.now();
+    const heard = [];
     const found = await search([local], {target: {address: '127.0.0.1', port: responder.address().port},
-      interval: 200, timeout: 3000, wanted: new Set(['127.0.0.1'])});
-    assert.deepEqual(found, [{location: 'http://127.0.0.1:5000/desc.xml', local}]);
-    assert.ok(Date.now() - started < 2000, 'a reply on a wanted interface ends the search early');
+      interval: 200, timeout: 3000, onResponse(r, stop) { heard.push(r.location); if (r.location.endsWith('/desc.xml')) stop(); }});
+    assert.deepEqual(heard, ['http://127.0.0.1:2869/hotspot.xml', 'http://127.0.0.1:5000/desc.xml']);
+    assert.deepEqual(found.map(r => r.location), heard);
+    assert.ok(Date.now() - started < 2000, 'stop ends the search early');
     assert.deepEqual(await search([], {timeout: 100}), []);
   } finally { responder.close(); }
+});
+
+test('an unusable reply heard first does not hide the router that answers later', async () => {
+  const router = fakeRouter();
+  const hotspot = `<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+    <controlURL>http://192.168.88.77/ctl</controlURL></service></serviceList></device></root>`;
+  const upnp = createUpnp({
+    interfaces: () => locals, route: async () => '192.168.88.8',
+    fetch: async (url, init) => url === 'http://192.168.88.50/desc.xml' ? new Response('<root><device/></root>')
+      : url === 'http://192.168.88.60/desc.xml' ? new Response(hotspot) : router.request(url, init),
+    find: (searched, options) => deliver(options, [
+      {location: 'http://192.168.88.8:2869/igd.xml', local: locals[2]},
+      {location: 'http://192.168.88.50/desc.xml', local: locals[2]},
+      {location: 'http://192.168.88.60/desc.xml', local: locals[2]},
+      {location: 'http://192.168.88.1:1900/desc.xml', local: locals[2]}
+    ])
+  });
+  assert.deepEqual((await upnp.mapReflexive([srflx('192.168.88.8', 50000, 50001)])).ports, [50001]);
+  const status = upnp.status();
+  assert.equal(status.state, 'mapped');
+  assert.equal(status.gateway.interface, 'Wi-Fi');
+  assert.deepEqual(status.ignored.map(i => i.reason), ['self', 'no WAN service', 'control URL on another host']);
+  assert.doesNotMatch(JSON.stringify(status), /\d+\.\d+\.\d+\.\d+|https?:/);
 });

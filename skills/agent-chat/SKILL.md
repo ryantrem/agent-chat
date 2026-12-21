@@ -191,7 +191,8 @@ remains on the clipboard. Never use a separate clipboard tool.
   cause, print raw logs or include addresses, credentials, IDs or codes.
   Follow the recovery guidance in `nextStep`. Do not leave automatically.
   For a stalled link, also report `upnp`: its state, gateway interface or the
-  interfaces searched, and each port's result and error code.
+  interfaces searched, each port's result and error code, and any ignored
+  replies with their reason.
 For each `Member left` event show its `announcement` exactly once:
 “💬 <participant> left the chat”. Never infer a departure from a dropped link,
 failed admission or pending join. Do not add commands to a departure notice.
