@@ -7,6 +7,7 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 import { mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
+import { PORTS_ENV, parsePortRange, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
 
 const root = join(homedir(), '.peer-chat');
@@ -204,6 +205,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
   const reserved = new Set();
   const tag = value => hash(key(value));
   const links = new Set(), inbox = [];
+  const udpPorts = parsePortRange(process.env[PORTS_ENV]), gatherInRange = serialize();
   const files = transfers({root, send, event, notify, confirmFile, filename, sessionRoot});
   const find = who => [...links].find(l => l.peer === who);
   const live = () => [...links].filter(l => l.open && l.member);
@@ -334,11 +336,13 @@ export function createChat(notify, confirmFile, sessionRoot) {
   }
   function connect(peer, offer, peerName) {
     check([...links].filter(l => l.peer).length < 7 && (!peer || (id(peer) && peer !== me && !find(peer))), 'Duplicate peer or room full');
+    check(!udpPorts?.error, udpPorts?.error);
     const pc = new RTCPeerConnection({
       iceServers: process.env.PEER_CHAT_LAN_ONLY === '1' ? [] : [{urls: 'stun:stun.l.google.com:19302'}],
       iceUseDefaultStunServer: false,
       iceUseTcp: false,
       iceGatheringCompletion: 'blocking',
+      ...(udpPorts?.range && {icePortRange: udpPorts.range}),
       // The answerer must still accept incoming checks after its own early checks exhaust.
       iceIncomingCheckTimeout: (lifetime + queueWindow + negotiation) / 1000,
       maxMessageSize: 32768
@@ -351,13 +355,15 @@ export function createChat(notify, confirmFile, sessionRoot) {
       if (['failed', 'closed', 'disconnected'].includes(state)) close(l, `Direct connection ${state}; no relay`);
     });
     l.ready = (async () => {
+      // Gathering binds the ICE sockets; with a fixed range, one gather at a time picks free ports.
+      const gather = udpPorts?.range ? task => gatherInRange(task) : task => task();
       if (offer === undefined) {
         bind(l, pc.createDataChannel('peer-chat-v3'));
-        await pc.setLocalDescription(await pc.createOffer());
+        await gather(async () => pc.setLocalDescription(await pc.createOffer()));
       } else {
         pc.onDataChannel.subscribe(dc => bind(l, dc));
         await remote(pc, offer, 'offer');
-        await pc.setLocalDescription(await pc.createAnswer());
+        await gather(async () => pc.setLocalDescription(await pc.createAnswer()));
       }
       check(links.has(l), 'Negotiation cancelled');
       l.raw = watchRawSockets(pc.iceTransports[0]?.connection, l.raw);
@@ -369,7 +375,13 @@ export function createChat(notify, confirmFile, sessionRoot) {
       const sdp = pc.localDescription?.sdp;
       check(sdp?.includes('a=candidate:'), 'No direct candidates');
       return sdp;
-    })().catch(() => { close(l, 'Direct negotiation failed'); throw Error('Direct negotiation failed; check /agent-chat status'); });
+    })().catch(e => {
+      close(l, 'Direct negotiation failed');
+      // werift gathers no candidates, without an error, when every port in the range is taken.
+      if (udpPorts?.range && /No direct candidates|port not found|EADDRINUSE/i.test(e?.message ?? ''))
+        throw Error(`No free UDP port in ${PORTS_ENV}=${udpPorts.label}. Leave other chats, or widen the range, then retry.`);
+      throw Error('Direct negotiation failed; check /agent-chat status');
+    });
     return l;
   }
   // One short-lived admission lock per member, never a permanent room owner.
@@ -660,7 +672,8 @@ export function createChat(notify, confirmFile, sessionRoot) {
       return {peer: l.peer, name: l.name, member: !!l.member, direct: l.open ? direct(l.pc) : false, rawUdp: rawReport(l.raw)};
     }),
     files: files.list(), unread: inbox.length + files.waiting(),
-    upnp: upnpStatus()
+    upnp: upnpStatus(),
+    ...(udpPorts && {udpPorts: udpPorts.error ? {error: udpPorts.error} : {range: udpPorts.label}})
   });
   function targets(to) {
     const open = live();

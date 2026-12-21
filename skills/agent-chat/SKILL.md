@@ -199,7 +199,9 @@ remains on the clipboard. Never use a separate clipboard tool.
   `suggestedRule` is present, show its `add` and `remove` commands unchanged
   in one powershell code block, with the diagnosis's condition for trying it,
   for the user to run and later remove in an elevated PowerShell. Never run
-  them or change firewall settings yourself.
+  them or change firewall settings yourself. The rule is port based when
+  `AGENT_CHAT_UDP_PORTS` is set (shown as `udpPorts`); otherwise mention that
+  setting it allows a port rule that survives Copilot updates. Never set it.
 For each `Member left` event show its `announcement` exactly once:
 “💬 <participant> left the chat”. Never infer a departure from a dropped link,
 failed admission or pending join. Do not add commands to a departure notice.

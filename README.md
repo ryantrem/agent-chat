@@ -464,6 +464,26 @@ The user runs and removes it in an elevated PowerShell. Agent Chat never runs
 it or changes firewall settings. The program path is versioned and changes when
 Copilot updates, so an old rule stops matching; remove it and add a new one.
 
+**Optional fixed UDP port range.** By default ICE sockets use random ports.
+Set `AGENT_CHAT_UDP_PORTS` to a range of 2 to 1000 ports between 1024 and
+65535 (for example `50000-50019`) in the environment Copilot starts with,
+then restart Copilot. Each ICE host socket then binds inside that range, so a
+port-based firewall rule keeps working across Copilot updates. Each link uses
+one port per local IPv4 address, so allow enough ports for the chats you run.
+When the range is used up, invitations and joins fail with "No free UDP port
+in AGENT_CHAT_UDP_PORTS=...". An invalid value is reported and blocks new
+links rather than silently using random ports. `peer_status` shows the
+setting as `udpPorts` and `/agent-chat status` as **UDP ports**. With a range
+set, the suggested temporary rule is port based instead:
+
+```powershell
+New-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 50000-50019 -Profile <current profile>
+Remove-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP'
+```
+
+A port rule admits those UDP ports for any program on the computer. Agent
+Chat never runs either command.
+
 - **Invitation expired** means no timely acceptance. **Post-accept timeout**
   means the inviter's separate 45-second budget ran out. It includes roster
   votes, the direct link, all introductions and readiness. Existing members

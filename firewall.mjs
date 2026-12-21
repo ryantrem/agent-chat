@@ -31,7 +31,7 @@ const PROFILE = {Public: 'Public', Private: 'Private', DomainAuthenticated: 'Dom
 // It never names the local firewall as the likely cause: that needs proof that the peer received
 // our candidates and sent checks to us, and the peer can only report over an already open channel.
 export function inboundUdpNotObserved(link, {failed = false, joining = false,
-  platform = process.platform, execPath = process.execPath, profiles = []} = {}) {
+  platform = process.platform, execPath = process.execPath, profiles = [], portRange} = {}) {
   if (!link?.checks || !link.rawUdp?.length || link.selected) return;
   if (link.checks.requestsSent + link.checks.retransmissionsSent === 0) return;
   if (!failed && !(link.stage === 'ICE checks' && link.linkSeconds >= SILENT_SECONDS)) return;
@@ -54,7 +54,12 @@ export function inboundUdpNotObserved(link, {failed = false, joining = false,
     result.networkProfiles = profiles;
     const current = [...new Set(profiles.map(p => PROFILE[p.category]).filter(Boolean))];
     // Suggested only. The user runs and removes it in an elevated PowerShell; Agent Chat never does.
-    result.suggestedRule = {
+    // With AGENT_CHAT_UDP_PORTS set, a port rule survives Copilot updates; otherwise scope to the program.
+    result.suggestedRule = portRange ? {
+      ports: portRange,
+      add: `New-NetFirewallRule -DisplayName '${RULE_NAME}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${portRange} -Profile ${current.join(',') || 'Private'}`,
+      remove: `Remove-NetFirewallRule -DisplayName '${RULE_NAME}'`
+    } : {
       add: `New-NetFirewallRule -DisplayName '${RULE_NAME}' -Direction Inbound -Action Allow -Protocol UDP -Program ${psQuote(execPath)} -Profile ${current.join(',') || 'Private'}`,
       remove: `Remove-NetFirewallRule -DisplayName '${RULE_NAME}'`
     };
@@ -68,7 +73,9 @@ export function notObservedText(d) {
   const causes = ` Possible causes: ${d.possibleCauses.join('; or ')}. Host program: ${d.hostExecutable}.`;
   const rule = d.suggestedRule
     ? ` Only if ${d.localFirewallEvidence}, the user may test the temporary rule below and remove it afterwards.` : '';
-  const versioned = d.suggestedRule ? ' The program path is versioned and changes when Copilot updates.' : '';
+  const versioned = !d.suggestedRule ? '' : d.suggestedRule.ports
+    ? ` The rule allows Agent Chat's configured UDP ports ${d.suggestedRule.ports} for any program on this computer.`
+    : ' The program path is versioned and changes when Copilot updates; setting AGENT_CHAT_UDP_PORTS allows a port-based rule instead.';
   return `${lead}${causes}${profiles}${rule}${versioned} Agent Chat never changes firewall settings.`;
 }
 

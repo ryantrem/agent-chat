@@ -4,6 +4,8 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { createChat } from './chat.mjs';
 import { serveOwner } from './owner-ipc.mjs';
 import { inboundUdpNotObserved, notObservedText, readNetworkProfiles, ruleBlock } from './firewall.mjs';
+import { PORTS_ENV, parsePortRange } from './udpports.mjs';
+const udpPortRange = parsePortRange(process.env[PORTS_ENV])?.label;
 import { PortServerTransport } from './worker-transport.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpath, lstat } from 'node:fs/promises';
@@ -100,7 +102,7 @@ function summarizeChecks(report, failed = false) {
   for (const link of report?.links ?? []) {
     const c = link.checks;
     if (!c) continue;
-    const silent = inboundUdpNotObserved(link, {failed, joining: report.since?.startsWith('join'), profiles: networkProfiles});
+    const silent = inboundUdpNotObserved(link, {failed, joining: report.since?.startsWith('join'), profiles: networkProfiles, portRange: udpPortRange});
     if (silent) report.inboundUdpNotObserved ??= {...silent, diagnosis: notObservedText(silent)};
     link.checkSummary = `ICE sent/received: requests ${c.requestsSent}/${c.requestsReceived} (+${c.retransmissionsSent} sent retries), responses ${c.responsesSent}/${c.responsesReceived}; rechecks ${link.rechecks}; pairs succeeded/nominated ${c.succeeded}/${c.nominated}.` +
       (link.rawUdp?.length ? ` Raw UDP received ${link.rawUdp.reduce((n, s) => n + s.rawRx, 0)} (${link.rawUdp.reduce((n, s) => n + s.rawRxUnknownSource, 0)} from unknown sources) on ${link.rawUdp.length} sockets.` : '');
@@ -124,6 +126,7 @@ function statusMarkdown(result) {
     invites.map(i => `**#${i.invitation} · ${i.expiryLabel}**\n\`\`\`text\n${joinCommand(i.offer)}\n\`\`\``).join('\n\n') || 'None',
     ...(result.files.length ? [`### Unsaved files (${result.files.length})\n${result.files.map(f => `- ${fileAnnouncement(f).slice('💬 '.length)}`).join('\n')}`] : []),
     ...(result.upnp ? [`**UPnP:** ${upnpSummary(result.upnp)}`] : []),
+    ...(result.udpPorts ? [`**UDP ports:** ${result.udpPorts.range ?? result.udpPorts.error}`] : []),
     ...[result.connection, result.lastFailure].filter(r => r?.inboundUdpNotObserved).slice(0, 1).map(({inboundUdpNotObserved: b}) =>
       `**Inbound UDP:** ${b.diagnosis}${ruleBlock(b)}`)
   ].join('\n\n');
