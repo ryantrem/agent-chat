@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
+
+test('an unadmitted join reports failure, is not membership and can be retried without leave', {timeout: 180000}, async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-pending-')));
+  // Invitations last 8 s; the guest gives up 8 + 30 + 2 s after the invitation was created. The 30 s
+  // negotiation window leaves room for real WebRTC admission when test files run in parallel.
+  const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0',
+    AGENT_CHAT_TEST_TIMING: '8000,30000,2000'};
+  const clients = [];
+  async function peer() {
+    const client = new Client({name: 'pending join test', version: '1'});
+    await client.connect(new StdioClientTransport({command: process.execPath, args: [server], env}));
+    clients.push(client);
+    return {client, events: []};
+  }
+  async function call(p, action, args = {}) {
+    const result = await p.client.callTool({name: 'peer_' + action, arguments: args});
+    if (result.isError) throw Error(result.content[0].text);
+    const data = JSON.parse(result.content[0].text);
+    if (action === 'read') p.events.push(...data.events);
+    return data;
+  }
+  async function until(fn, label, ms = 60000, p) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (await fn()) return;
+      await sleep(200);
+    }
+    assert.fail(`Timed out waiting for ${label}${p ? '; status ' + JSON.stringify(await call(p, 'status')) : ''}`);
+  }
+  const announced = (p, pattern) => until(async () => {
+    await call(p, 'read');
+    return p.events.some(e => pattern.test(e.announcement ?? ''));
+  }, `${pattern}; got ${JSON.stringify(p.events.map(e => e.announcement ?? e.status))}`, 60000, p);
+  try {
+    const host = await peer(), guest = await peer();
+    await call(host, 'create', {name: 'Host'});
+
+    // Unaccepted join times out: the guest is told it did not join, and the inviter that the invitation expired.
+    const first = await call(host, 'invite');
+    const pending = await call(guest, 'join', {name: 'Guest', offer: first.offer});
+    assert.equal(pending.member, false);
+    const waiting = await call(guest, 'status', {includeInvitations: true});
+    assert.equal(waiting.member, false);
+    assert.equal(waiting.joining.inviter, 'Host');
+    assert.match(waiting.statusMarkdown, /You are not a member yet/);
+    await announced(host, /^💬 Invitation #1 expired without being used/);
+    await announced(guest, /^💬 Join timed out: you did not join the chat with Host\. .*`\/agent-chat join Guest <invitation-code>`/);
+    const after = await call(guest, 'status');
+    assert.equal(after.member, false);
+    assert.equal(after.room, null);
+    assert.equal(after.joining, undefined);
+    assert.equal(guest.events.filter(e => /^💬 Join/.test(e.announcement ?? '')).length, 1, 'One failure notice');
+
+    // A still-pending join is replaced by a fresh join without leave, and the fresh one is admitted.
+    const stale = await call(host, 'invite');
+    await call(guest, 'join', {name: 'Guest', offer: stale.offer});
+    const fresh = await call(host, 'invite');
+    const retry = await call(guest, 'join', {name: 'Guest', offer: fresh.offer});
+    assert.equal(retry.replacedPendingJoin, 'Host');
+    await call(host, 'accept', {answer: retry.answer});
+    await until(async () => (await call(guest, 'status')).member, 'retry admission');
+    await call(host, 'cancel', {invitation: stale.invitation}).catch(() => {});
+    await call(guest, 'read');
+    assert.ok(!guest.events.some(e => /Replaced/.test(e.status ?? '')), 'Replacing a pending join is silent');
+
+    // A real member still cannot join another chat.
+    const other = await peer();
+    await call(other, 'create', {name: 'Other'});
+    const elsewhere = await call(other, 'invite');
+    await assert.rejects(call(guest, 'join', {name: 'Guest', offer: elsewhere.offer}), /^Error: You are already in a chat\. Run `\/agent-chat leave` first/);
+    assert.equal((await call(guest, 'status')).member, true);
+  } finally {
+    await Promise.all(clients.map(c => c.close().catch(() => {})));
+    await rm(home, {recursive: true, force: true}).catch(() => {});
+  }
+});

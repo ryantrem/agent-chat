@@ -107,6 +107,9 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
   function ack(l, f, stage) {
     send(l, {kind: 'stream-ack', tx: f.tx, stage, offset: f.offset});
   }
+  function detachAdapter() {
+    for (const l of receiving) if (!l.incoming.waiting) reject(l, 'cancelled');
+  }
   function waiting() {
     return [...receiving].filter(l => l.incoming.waiting);
   }
@@ -289,6 +292,7 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
     pending.clear();
   }
   return {
+    detachAdapter,
     control, chunk, transmit, disconnect, clear, review, waiting: () => waiting().length,
     list: () => [...pending.values()].map(f => f.meta),
     async save({fileId, from, filename, receipt}) {

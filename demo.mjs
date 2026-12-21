@@ -276,8 +276,9 @@ try {
       console.log(`Same v3 payload, legacy -> compact characters: offer ${legacy(offer).length} -> ${offer.length}; answer ${plainAnswer.length} -> ${answer.length}`);
     }
     const forged = JSON.parse(Buffer.from(plainAnswer, 'base64url'));
-    forged.name = '🛰 ALICE';
-    await inviter.reject('accept', {answer: Buffer.from(JSON.stringify(forged)).toString('base64url')});
+    // A live member's name stays blocked, ignoring case; departed names are reclaimable.
+    forged.name = inviter.name.toUpperCase();
+    await inviter.reject('accept', {answer: Buffer.from(JSON.stringify(forged)).toString('base64url')}, 'in use by a connected participant');
     const response = escaped ? escapedOldToken(plainAnswer) : responseInfo.command.split(' ').at(-1);
     if (escaped) await inviter.reject('accept', {answer: response.split('\\')[0]}, 'Truncated or invalid');
     const accepted = await inviter.call('accept', {answer: response});

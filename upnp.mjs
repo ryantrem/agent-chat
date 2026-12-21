@@ -1,73 +1,228 @@
 import dgram from 'node:dgram';
+import { networkInterfaces } from 'node:os';
 
 // Best-effort UPnP IGD port mapping so peers behind symmetric NAT can reach our server-reflexive candidate.
+// Discovery is bound per interface because multi-homed hosts (hotspot, Hyper-V, VPN adapters) may
+// otherwise send the multicast search out of the wrong adapter or hear their own local gateway service.
+const SSDP = {address: '239.255.255.250', port: 1900};
 const WAN = /urn:schemas-upnp-org:service:WAN(IP|PPP)Connection:\d/;
-let gateway;
+const DEVICES = ['urn:schemas-upnp-org:device:InternetGatewayDevice:1', 'urn:schemas-upnp-org:device:InternetGatewayDevice:2'];
+const WILDCARD = new Set(['0.0.0.0', '::']);
 
-function discover(timeout = 1500) {
+const ipv4 = s => typeof s === 'string' && /^(\d{1,3})(\.\d{1,3}){3}$/.test(s) && s.split('.').every(n => Number(n) <= 255);
+const toInt = s => s.split('.').reduce((n, part) => (n << 8 | Number(part)) >>> 0, 0);
+export const sameSubnet = (a, b, mask) => ipv4(a) && ipv4(b) && ipv4(mask) &&
+  ((toInt(a) & toInt(mask)) >>> 0) === ((toInt(b) & toInt(mask)) >>> 0);
+// Interface names and device strings come from the OS or the LAN: keep them short, printable data.
+const label = (s, max = 64) => String(s ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').trim().slice(0, max) || undefined;
+const model = s => String(s ?? '').replace(/[^A-Za-z0-9 ._()+-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 48) || undefined;
+
+export function localInterfaces(all = networkInterfaces()) {
+  const result = [];
+  for (const [name, addresses] of Object.entries(all))
+    for (const a of addresses ?? [])
+      if ((a.family === 'IPv4' || a.family === 4) && !a.internal && ipv4(a.address) && !a.address.startsWith('169.254.'))
+        result.push({name: label(name) ?? 'unnamed', address: a.address, netmask: a.netmask});
+  return result;
+}
+
+// Interfaces behind our ICE sockets first, in candidate order, then every other IPv4 interface.
+export function orderInterfaces(locals, preferred) {
+  const rank = a => { const i = preferred.indexOf(a.address); return i < 0 ? preferred.length : i; };
+  return [...locals].sort((a, b) => rank(a) - rank(b));
+}
+
+// The local address the OS would use toward host; a connected UDP socket sends nothing.
+export function routeSource(host) {
   return new Promise(resolve => {
     const s = dgram.createSocket('udp4');
-    const done = value => { clearTimeout(t); try { s.close(); } catch {} resolve(value); };
-    const t = setTimeout(() => done(undefined), timeout);
+    const done = value => { try { s.close(); } catch {} resolve(value); };
     s.on('error', () => done(undefined));
-    s.on('message', m => {
-      const loc = /^location:\s*(\S+)/im.exec(m.toString())?.[1];
-      if (loc) done(loc);
-    });
-    s.bind(() => s.send('M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\n' +
-      'ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n', 1900, '239.255.255.250'));
+    try { s.connect(9, host, () => { try { done(s.address().address); } catch { done(undefined); } }); }
+    catch { done(undefined); }
   });
 }
 
-async function findGateway() {
-  if (gateway !== undefined) return gateway;
-  try {
-    const loc = await discover();
-    if (!loc) return gateway = null;
-    const xml = await (await fetch(loc, {signal: AbortSignal.timeout(2000)})).text();
-    for (const svc of xml.split(/<service>/i).slice(1)) {
-      const type = /<serviceType>([^<]+)/i.exec(svc)?.[1];
-      const ctl = /<controlURL>([^<]+)/i.exec(svc)?.[1];
-      if (type && ctl && WAN.test(type)) return gateway = {type, url: new URL(ctl, loc).href, local: new URL(loc).hostname};
+// Sends M-SEARCH from a socket bound to each interface, resending every interval until timeout.
+// Resolves early once an interface in `wanted` hears a reply. Returns [{location, local}].
+export function search(locals, {timeout = 2500, interval = 800, wanted = new Set(), target = SSDP} = {}) {
+  return new Promise(resolve => {
+    const sockets = [], responses = [];
+    let finished = false, rounds = 0;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      clearInterval(resend);
+      for (const {socket} of sockets) try { socket.close(); } catch {}
+      resolve(responses);
+    };
+    const timer = setTimeout(finish, timeout);
+    const message = st => Buffer.from(`M-SEARCH * HTTP/1.1\r\nHOST: ${SSDP.address}:${SSDP.port}\r\nMAN: "ssdp:discover"\r\nMX: 1\r\nST: ${st}\r\n\r\n`);
+    const sendAll = () => {
+      rounds++;
+      for (const {socket, ready} of sockets) if (ready()) for (const st of DEVICES) socket.send(message(st), target.port, target.address, () => {});
+    };
+    for (const local of locals) {
+      const socket = dgram.createSocket({type: 'udp4', reuseAddr: false});
+      let bound = false;
+      sockets.push({socket, ready: () => bound});
+      socket.on('error', () => { bound = false; try { socket.close(); } catch {} });
+      socket.on('message', m => {
+        const location = /^location:\s*(\S+)/im.exec(m.toString('latin1'))?.[1];
+        if (!location || responses.some(r => r.location === location && r.local === local)) return;
+        responses.push({location, local});
+        if (wanted.has(local.address)) finish();
+      });
+      socket.bind({address: local.address, port: 0}, () => {
+        try {
+          if (target === SSDP) {
+            socket.setMulticastInterface(local.address);
+            // Never hear this host's own SSDP service, such as a hotspot's gateway.
+            socket.setMulticastLoopback(false);
+            socket.setMulticastTTL(2);
+          }
+          bound = true;
+          for (const st of DEVICES) socket.send(message(st), target.port, target.address, () => {});
+        } catch { try { socket.close(); } catch {} }
+      });
     }
-  } catch {}
-  return gateway = null;
+    const resend = setInterval(() => { if (rounds < 2) sendAll(); }, interval);
+    if (!locals.length) finish();
+  });
 }
 
-async function soap(g, action, body) {
-  const res = await fetch(g.url, {method: 'POST', signal: AbortSignal.timeout(2000),
-    headers: {'Content-Type': 'text/xml; charset="utf-8"', SOAPAction: `"${g.type}#${action}"`},
-    body: `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" ` +
-      `s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:${action} xmlns:u="${g.type}">${body}` +
-      `</u:${action}></s:Body></s:Envelope>`});
+class UpnpError extends Error {
+  constructor(message, code, description) { super(message); this.code = code; this.description = description; }
+}
+
+export function soapFault(status, text) {
+  const code = Number(/<errorCode>\s*(\d{1,4})\s*<\/errorCode>/i.exec(text)?.[1]) || undefined;
+  const description = model(/<errorDescription>([^<]*)</i.exec(text)?.[1]);
+  return new UpnpError(code ? `UPnP error ${code}` : `HTTP ${status}`, code, description);
+}
+
+async function readCapped(res, limit = 262144) {
   const text = await res.text();
-  if (!res.ok) throw Error(`${action} ${res.status}`);
+  if (text.length > limit) throw Error('Response too large');
   return text;
 }
 
-// candidates: werift local candidates. Returns a release function and the mapped ports.
-export async function mapReflexive(candidates, lease = 900) {
-  if (process.env.PEER_CHAT_UPNP === '0') return {ports: [], release() {}};
-  const srflx = candidates.filter(c => c.type === 'srflx' && c.transport.toLowerCase() === 'udp' && c.relatedPort &&
-    c.relatedAddress && !['0.0.0.0', '::'].includes(c.relatedAddress));
-  if (!srflx.length) return {ports: [], release() {}};
-  const g = await findGateway();
-  if (!g) return {ports: [], release() {}};
-  let external;
-  try { external = /<NewExternalIPAddress>([^<]+)/i.exec(await soap(g, 'GetExternalIPAddress', ''))?.[1]; } catch {}
-  const ports = [];
-  for (const c of srflx) {
-    if (external && c.host !== external) continue;
-    try {
-      await soap(g, 'AddPortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${c.port}</NewExternalPort>` +
-        `<NewProtocol>UDP</NewProtocol><NewInternalPort>${c.relatedPort}</NewInternalPort>` +
-        `<NewInternalClient>${c.relatedAddress}</NewInternalClient><NewEnabled>1</NewEnabled>` +
-        `<NewPortMappingDescription>agent-chat</NewPortMappingDescription><NewLeaseDuration>${lease}</NewLeaseDuration>`);
-      ports.push(c.port);
-    } catch {}
+export function createUpnp({interfaces = localInterfaces, find = search, fetch: request = fetch, route = routeSource,
+  now = Date.now, positiveTtl = 600000, negativeTtl = 30000} = {}) {
+  let cache, inflight;
+  let last = {enabled: process.env.PEER_CHAT_UPNP !== '0', state: 'not attempted'};
+
+  // A gateway must be a different host on the receiving interface's subnet, with a WAN control URL on that host.
+  async function describe({location, local}, locals) {
+    let url;
+    try { url = new URL(location); } catch { return; }
+    if (url.protocol !== 'http:' || !ipv4(url.hostname) || locals.some(l => l.address === url.hostname) ||
+      (local.netmask && !sameSubnet(url.hostname, local.address, local.netmask))) return;
+    const res = await request(url.href, {signal: AbortSignal.timeout(2000), redirect: 'error'});
+    if (!res.ok) return;
+    const xml = await readCapped(res);
+    for (const svc of xml.split(/<service>/i).slice(1)) {
+      const type = /<serviceType>([^<]+)/i.exec(svc)?.[1]?.trim();
+      const ctl = /<controlURL>([^<]+)/i.exec(svc)?.[1]?.trim();
+      if (!type || !ctl || !WAN.test(type)) continue;
+      const control = new URL(ctl, url);
+      if (control.protocol !== 'http:' || control.hostname !== url.hostname) continue;
+      return {type, url: control.href, local, service: WAN.exec(type)[0].split(':').slice(-2).join(':'),
+        model: model([/<manufacturer>([^<]*)/i.exec(xml)?.[1], /<modelName>([^<]*)/i.exec(xml)?.[1]].filter(Boolean).join(' '))};
+    }
   }
-  return {ports, release() {
-    for (const port of ports) soap(g, 'DeletePortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort>` +
-      `<NewProtocol>UDP</NewProtocol>`).catch(() => {});
-  }};
+
+  async function discover(preferred) {
+    const locals = interfaces();
+    const searched = orderInterfaces(locals, preferred);
+    if (!searched.length) return {gateway: null, searched, reason: 'no IPv4 network interfaces'};
+    const wanted = new Set(preferred.filter(a => locals.some(l => l.address === a)));
+    const responses = await find(searched, {wanted});
+    responses.sort((a, b) => searched.indexOf(a.local) - searched.indexOf(b.local));
+    for (const response of responses) {
+      try {
+        const gateway = await describe(response, locals);
+        if (gateway) return {gateway, searched};
+      } catch {}
+    }
+    return {gateway: null, searched, reason: responses.length ? 'no usable gateway answered' : 'no gateway answered'};
+  }
+
+  async function findGateway(preferred) {
+    const t = now();
+    if (cache && t < cache.until && (cache.gateway ? interfaces().some(l => l.address === cache.gateway.local.address)
+      : preferred.every(a => cache.preferred.includes(a)))) return cache;
+    inflight ??= discover(preferred).then(result => {
+      cache = {...result, preferred, until: now() + (result.gateway ? positiveTtl : negativeTtl)};
+      return cache;
+    }).finally(() => { inflight = undefined; });
+    return inflight;
+  }
+
+  async function soap(g, action, body) {
+    const res = await request(g.url, {method: 'POST', signal: AbortSignal.timeout(2000), redirect: 'error',
+      headers: {'Content-Type': 'text/xml; charset="utf-8"', SOAPAction: `"${g.type}#${action}"`},
+      body: `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" ` +
+        `s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:${action} xmlns:u="${g.type}">${body}` +
+        `</u:${action}></s:Body></s:Envelope>`});
+    const text = await readCapped(res);
+    if (!res.ok) throw soapFault(res.status, text);
+    return text;
+  }
+
+  const none = {ports: [], release() {}};
+  const report = (state, extra = {}) => { last = {enabled: true, state, checkedAt: new Date(now()).toISOString(), ...extra}; };
+
+  // candidates: werift local candidates. Returns a release function and the mapped external ports.
+  async function mapReflexive(candidates, lease = 900) {
+    if (process.env.PEER_CHAT_UPNP === '0') { last = {enabled: false, state: 'disabled'}; return none; }
+    const srflx = candidates.filter(c => c.type === 'srflx' && c.transport?.toLowerCase() === 'udp' &&
+      ipv4(c.host) && c.port && c.relatedPort && (ipv4(c.relatedAddress) || WILDCARD.has(c.relatedAddress)));
+    if (!srflx.length) { report('no server-reflexive candidate'); return none; }
+    // A wildcard ICE socket sends from whichever interface the OS routes through.
+    const bases = await Promise.all(srflx.map(c => WILDCARD.has(c.relatedAddress) ? route(c.host) : c.relatedAddress));
+    const preferred = [...new Set(bases.filter(ipv4))];
+    const found = await findGateway(preferred);
+    const searched = found.searched.map(l => l.name);
+    const nameOf = address => interfaces().find(l => l.address === address)?.name ?? 'unknown interface';
+    const g = found.gateway;
+    if (!g) { report('no gateway', {searched, reason: found.reason}); return none; }
+    let external;
+    try { external = /<NewExternalIPAddress>([^<]+)/i.exec(await soap(g, 'GetExternalIPAddress', ''))?.[1]?.trim(); } catch {}
+    const ports = [], mappings = [];
+    for (const [i, c] of srflx.entries()) {
+      const entry = {externalPort: c.port, internalPort: c.relatedPort, interface: bases[i] ? nameOf(bases[i]) : 'unknown interface'};
+      if (mappings.some(m => m.externalPort === c.port)) continue;
+      mappings.push(entry);
+      if (bases[i] !== g.local.address) { entry.result = 'skipped'; entry.reason = 'ICE socket is not on the gateway interface'; continue; }
+      if (external && c.host !== external) { entry.result = 'skipped'; entry.reason = 'reflexive address is not the gateway external address (another NAT in the path)'; continue; }
+      try {
+        await soap(g, 'AddPortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${c.port}</NewExternalPort>` +
+          `<NewProtocol>UDP</NewProtocol><NewInternalPort>${c.relatedPort}</NewInternalPort>` +
+          `<NewInternalClient>${bases[i]}</NewInternalClient><NewEnabled>1</NewEnabled>` +
+          `<NewPortMappingDescription>agent-chat</NewPortMappingDescription><NewLeaseDuration>${lease}</NewLeaseDuration>`);
+        entry.result = 'mapped';
+        ports.push(c.port);
+      } catch (e) {
+        entry.result = 'failed';
+        if (e.code) entry.errorCode = e.code;
+        entry.error = e.description ?? (e instanceof UpnpError ? e.message : e.name === 'TimeoutError' ? 'timed out' : 'request failed');
+      }
+    }
+    const failed = mappings.some(m => m.result === 'failed');
+    report(ports.length ? (ports.length === mappings.length ? 'mapped' : 'partially mapped') : failed ? 'mapping failed' : 'not mapped', {
+      searched, gateway: {interface: g.local.name, service: g.service, ...(g.model && {model: g.model})},
+      externalAddressMatches: external ? srflx.some(c => c.host === external) : 'unknown', mappings});
+    return {ports, release() {
+      for (const port of ports) soap(g, 'DeletePortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort>` +
+        `<NewProtocol>UDP</NewProtocol>`).catch(() => {});
+    }};
+  }
+
+  return {mapReflexive, status: () => structuredClone(last)};
 }
+
+const shared = createUpnp();
+export const mapReflexive = shared.mapReflexive;
+export const upnpStatus = shared.status;
