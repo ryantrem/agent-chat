@@ -50,7 +50,8 @@ export function inboundUdpNotObserved(link, {failed = false, joining = false,
   if (windows) result.networkProfiles = profiles;
   if (windows || platform === 'darwin') {
     // /agent-chat firewall only reads settings and shows literal commands for the user to run; Agent Chat runs nothing.
-    const verified = portSource === SETUP_SOURCE && samePath(setupProgram, execPath);
+    // A ports-only rule records no program; an older program-scoped one stops matching after a Copilot update.
+    const verified = portSource === SETUP_SOURCE && (setupProgram === undefined || samePath(setupProgram, execPath));
     result.suggestedAction = {command: '/agent-chat firewall', verified, ...(verified && {ports: portRange})};
   }
   return result;

@@ -58,24 +58,23 @@ export function ruleProfiles(text) {
   return PROFILES.filter(p => new RegExp(`\\b${p}\\b`, 'i').test(text ?? ''));
 }
 
-// An absolute local Windows path to an .exe with nothing PowerShell, cmd or the firewall could misread.
-export const validProgram = p => typeof p === 'string' && p.length <= 260 && /^[A-Za-z]:\\[^\0-\x1f"*?<>|`$%^&]+\.exe$/i.test(p) && !/\\\.\.?(\\|$)/.test(p);
 const psQuote = s => `'${String(s).replace(/'/g, "''")}'`;
 
-export function windowsCommands({range, profiles, program, replace = false, legacy = false}) {
+// Ports only, no program filter: Windows needs a full program path, and Copilot's is versioned
+// (...\copilot-sdk\cli\<version>\copilot.exe), so a program rule would stop matching after every update.
+export function windowsCommands({range, profiles, replace = false, legacy = false}) {
   if (!parsePortRange(range)?.range || !/^\d{4,5}-\d{4,5}$/.test(range)) throw Error('Invalid port range');
   if (!profiles.length || !profiles.every(p => PROFILES.includes(p))) throw Error('Invalid network profile');
-  if (!validProgram(program)) throw Error('Agent Chat cannot give a firewall command for this program path');
   const names = [...(replace ? [RULE] : []), ...(legacy ? [LEGACY_RULE] : [])];
   const psRemove = names.map(n => `Remove-NetFirewallRule -DisplayName ${psQuote(n)} -ErrorAction SilentlyContinue; `).join('');
   const cmdRemove = names.map(n => `netsh advfirewall firewall delete rule name="${n}" & `).join('');
   return {
     powershell: {
-      add: `${psRemove}New-NetFirewallRule -DisplayName ${psQuote(RULE)} -Group ${psQuote(GROUP)} -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${range} -Program ${psQuote(program)} -Profile ${profiles.join(',')}`,
+      add: `${psRemove}New-NetFirewallRule -DisplayName ${psQuote(RULE)} -Group ${psQuote(GROUP)} -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${range} -Profile ${profiles.join(',')}`,
       remove: `Remove-NetFirewallRule -DisplayName ${psQuote(RULE)}`
     },
     cmd: {
-      add: `${cmdRemove}netsh advfirewall firewall add rule name="${RULE}" dir=in action=allow protocol=UDP localport=${range} program="${program}" profile=${profiles.map(p => p.toLowerCase()).join(',')} enable=yes`,
+      add: `${cmdRemove}netsh advfirewall firewall add rule name="${RULE}" dir=in action=allow protocol=UDP localport=${range} profile=${profiles.map(p => p.toLowerCase()).join(',')} enable=yes`,
       remove: `netsh advfirewall firewall delete rule name="${RULE}"`
     }
   };
@@ -98,14 +97,15 @@ export function assessWindows(state, {host = socketOwner(), range = DEFAULT_RANG
   const ignoring = guarded.filter(p => state.profiles.find(x => x.name === p)?.allowLocalRules === false);
   if (ignoring.length) return {...base, status: 'policy', policyIgnoresLocalRules: ignoring};
   if (!guarded.length) return {...base, status: 'off'};
-  const matches = r => r?.enabled && r.inbound && r.allow && r.protocol === 'UDP' && r.localPort === range && samePath(r.program, host) && coversAll(r, guarded);
-  if (matches(ours)) return {...base, status: 'verified', remove: REMOVE};
+  const fits = r => r?.enabled && r.inbound && r.allow && r.protocol === 'UDP' && r.localPort === range && coversAll(r, guarded);
+  const profiles = PROFILES.filter(p => guarded.includes(p) || (ours && ruleProfiles(ours.profile).includes(p)));
+  if (fits(ours) && !ours.program) return {...base, status: 'verified', remove: REMOVE};
+  // A rule from an earlier version scoped to this exact program still works today, but stops after an update.
+  if (fits(ours) && samePath(ours.program, host))
+    return {...base, status: 'verified-program', remove: REMOVE, profiles, commands: windowsCommands({range, profiles, replace: true, legacy})};
   const allowedBy = state.hostRules.find(r => r.name !== RULE && r.allow && ['UDP', 'Any'].includes(r.protocol) && anyPort(r.localPort) && coversAll(r, guarded));
   if (allowedBy && !blocking.length) return {...base, status: 'allowed', allowedBy: allowedBy.name};
-  if (!validProgram(host)) return {...base, status: 'unsupported-path'};
-  const status = !ours ? 'recommended' : ours.program && !samePath(ours.program, host) ? 'stale' : 'mismatch';
-  const profiles = PROFILES.filter(p => guarded.includes(p) || (ours && ruleProfiles(ours.profile).includes(p)));
-  return {...base, status, profiles, commands: windowsCommands({range, profiles, program: host, replace: !!ours, legacy})};
+  return {...base, status: ours ? 'mismatch' : 'recommended', profiles, commands: windowsCommands({range, profiles, replace: !!ours, legacy})};
 }
 
 // macOS Application Firewall, read without sudo.
@@ -141,10 +141,12 @@ export async function check({platform = process.platform, run, host = socketOwne
   if (code !== 0) throw Error('Could not read Windows Defender Firewall settings');
   const result = assessWindows(parseWindows(stdout), {host, range: (fromEnv ?? parsePortRange(DEFAULT_RANGE)).label});
   const recorded = configuredPorts({}, path);
-  if (result.status === 'verified' && !fromEnv) {
-    if (recorded?.label !== result.range || !samePath(recorded.program, host)) {
+  if (['verified', 'verified-program'].includes(result.status) && !fromEnv) {
+    // program is recorded only for an older program-scoped rule, which an update makes stop matching.
+    const program = result.status === 'verified-program' ? host : undefined;
+    if (recorded?.label !== result.range || recorded.program !== program) {
       mkdirSync(dirname(path), {recursive: true});
-      writeFileSync(path, JSON.stringify({range: result.range, rule: RULE, program: host}) + '\n');
+      writeFileSync(path, JSON.stringify({range: result.range, rule: RULE, ...(program && {program})}) + '\n');
     }
   } else if (!result.rule && recorded?.source === SETUP_SOURCE) rmSync(path, {force: true});
   return {...result, usingRange: configuredPorts(env, path)?.label ?? null};
@@ -163,22 +165,25 @@ export function instructions(r) {
     switch (r.status) {
       case 'off': lines.push('Windows Defender Firewall is off for the current network type, so no rule is needed.'); break;
       case 'policy': lines.push(`Your organization's Group Policy ignores local firewall rules on ${r.policyIgnoresLocalRules.join(' and ')} networks, so a rule you add would have no effect. Ask your IT administrator to allow inbound UDP for ${r.hostExecutable}.`); break;
-      case 'unsupported-path': lines.push(`Agent Chat cannot give an exact command for the program path ${r.hostExecutable}.`); break;
       case 'allowed': lines.push(`The existing Windows rule "${r.allowedBy}" already allows inbound UDP for ${r.hostExecutable}, so no Agent Chat rule is needed.`); break;
       case 'verified':
-        lines.push(`Verified: the rule "${RULE}" allows inbound UDP to local ports ${r.range} on ${r.rule.profile} networks, only for ${r.hostExecutable}. Agent Chat uses ${r.usingRange ? `ports ${r.usingRange}` : 'these ports'} for new invitations and joins.`);
+        lines.push(`Verified: the rule "${RULE}" allows inbound UDP to local ports ${r.range} on ${r.rule.profile} networks, for any program listening on those ports. Agent Chat uses ${r.usingRange ? `ports ${r.usingRange}` : 'these ports'} for new invitations and joins.`);
         lines.push('To remove it later, run this in an administrator Windows PowerShell:', fence('powershell', r.remove.powershell), 'Or in an administrator Command Prompt:', fence('bat', r.remove.cmd));
         break;
+      case 'verified-program':
+        lines.push(`The rule "${RULE}" works today, but it is limited to the program ${r.rule.program}, whose path changes with every Copilot update, so it will stop working after the next one. To replace it with a rule that keeps working, open **Windows PowerShell** as administrator and run:`, fence('powershell', r.commands.powershell.add));
+        lines.push('Or in an administrator **Command Prompt**:', fence('bat', r.commands.cmd.add));
+        lines.push(`The new rule allows inbound UDP to local ports ${r.range} on ${r.profiles.join(' and ')} networks, for any program listening on those ports, not only Agent Chat.`);
+        lines.push('To remove it later (as administrator), in Windows PowerShell:', fence('powershell', r.commands.powershell.remove), 'or in Command Prompt:', fence('bat', r.commands.cmd.remove));
+        break;
       default: {
-        const lead = r.status === 'stale'
-          ? `The rule "${RULE}" was made for ${r.rule.program}, which no longer matches the current Copilot program ${r.hostExecutable} (Copilot was updated). The command below replaces it.`
-          : r.status === 'mismatch'
-            ? `The rule "${RULE}" does not match what Agent Chat needs (ports ${r.range}, program ${r.hostExecutable}, ${r.profiles.join(' and ')} networks). The command below replaces it.`
-            : `Windows Defender Firewall is on for this ${where} and no rule lets peers reach Agent Chat.`;
+        const lead = r.status === 'mismatch'
+          ? `The rule "${RULE}" does not match what Agent Chat needs (inbound UDP to ports ${r.range} on ${r.profiles.join(' and ')} networks${r.rule.program ? `; it is also limited to ${r.rule.program}, which no longer runs Agent Chat after a Copilot update` : ''}). The command below replaces it.`
+          : `Windows Defender Firewall is on for this ${where} and no rule lets peers reach Agent Chat.`;
         lines.push(`${lead} ${MAYBE}`);
         lines.push(`If you want the rule (or a connection failed with "No inbound UDP observed"), add it yourself. ${ADMIN_PS}`, fence('powershell', r.commands.powershell.add));
         lines.push('Or open **Command Prompt** with **Run as administrator** and run:', fence('bat', r.commands.cmd.add));
-        lines.push(`It allows inbound UDP to local ports ${r.range} on ${r.profiles.join(' and ')} networks, only for ${r.hostExecutable} (the program that runs Agent Chat). Then run \`/agent-chat firewall\` again: Agent Chat checks the rule (read-only) and, once it matches, uses only these ports for new invitations and joins. After a Copilot update the program path changes and this check shows a replacement command.`);
+        lines.push(`It allows inbound UDP to local ports ${r.range} on ${r.profiles.join(' and ')} networks, for any program listening on those ports, not only Agent Chat. Then run \`/agent-chat firewall\` again: Agent Chat checks the rule (read-only) and, once it matches, uses only these ports for new invitations and joins.`);
         lines.push('To remove it later (also as administrator), in Windows PowerShell:', fence('powershell', r.commands.powershell.remove), 'or in Command Prompt:', fence('bat', r.commands.cmd.remove));
       }
     }
@@ -202,7 +207,7 @@ export function instructions(r) {
 // One sentence for create and join when the background check found that a rule may be needed.
 export function hint(r) {
   if (!r) return '';
-  if (r.status === 'stale') return " Agent Chat's Windows firewall rule was made for an earlier Copilot version and no longer applies; run `/agent-chat firewall` for the exact command to replace it.";
+  if (r.status === 'verified-program') return " Agent Chat's Windows firewall rule is limited to this Copilot version's program path and will stop working after the next Copilot update; run `/agent-chat firewall` for the command that replaces it with a ports-only rule.";
   if (['recommended', 'mismatch'].includes(r.status) || (r.platform === 'darwin' && ['block-all', 'blocked'].includes(r.status)))
     return ' Your firewall may block peers that cannot reach you first (for example behind a strict NAT such as a cloud VM). Run `/agent-chat firewall` for the exact command to run yourself if a connection fails.';
   return '';

@@ -12,7 +12,7 @@ import { READ, SOCKETFILTERFW, assessMac, assessWindows, check, hint, instructio
 
 const host = "C:\\Users\\Pat O'Neil\\AppData\\Local\\copilot-sdk\\cli\\1.0.126-4\\copilot.exe";
 const ours = (over = {}) => ({name: 'Agent Chat inbound UDP', group: 'Agent Chat', enabled: 'True', direction: 'Inbound', action: 'Allow',
-  profile: 'Public', protocol: 'UDP', localPort: '42800-42863', program: host, ...over});
+  profile: 'Public', protocol: 'UDP', localPort: '42800-42863', program: 'Any', ...over});
 const on = [{name: 'Domain', enabled: 'True', allowLocalRules: 'NotConfigured'}, {name: 'Private', enabled: 'True', allowLocalRules: 'NotConfigured'},
   {name: 'Public', enabled: 'True', allowLocalRules: 'NotConfigured'}];
 const state = (over = {}) => parseWindows(JSON.stringify({rules: [], hostRules: [], profiles: on, categories: ['Public'], ...over}));
@@ -41,8 +41,8 @@ test('with no rule on a Public network, it shows literal PowerShell and netsh co
   const r = assessWindows(state(), {host});
   assert.equal(r.status, 'recommended');
   assert.deepEqual(r.profiles, ['Public']);
-  assert.equal(r.commands.powershell.add, `New-NetFirewallRule -DisplayName 'Agent Chat inbound UDP' -Group 'Agent Chat' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 42800-42863 -Program 'C:\\Users\\Pat O''Neil\\AppData\\Local\\copilot-sdk\\cli\\1.0.126-4\\copilot.exe' -Profile Public`);
-  assert.equal(r.commands.cmd.add, `netsh advfirewall firewall add rule name="Agent Chat inbound UDP" dir=in action=allow protocol=UDP localport=42800-42863 program="${host}" profile=public enable=yes`);
+  assert.equal(r.commands.powershell.add, `New-NetFirewallRule -DisplayName 'Agent Chat inbound UDP' -Group 'Agent Chat' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 42800-42863 -Profile Public`);
+  assert.equal(r.commands.cmd.add, `netsh advfirewall firewall add rule name="Agent Chat inbound UDP" dir=in action=allow protocol=UDP localport=42800-42863 profile=public enable=yes`);
   assert.equal(r.commands.powershell.remove, `Remove-NetFirewallRule -DisplayName 'Agent Chat inbound UDP'`);
   assert.equal(r.commands.cmd.remove, 'netsh advfirewall firewall delete rule name="Agent Chat inbound UDP"');
   const text = instructions(r);
@@ -51,23 +51,33 @@ test('with no rule on a Public network, it shows literal PowerShell and netsh co
   assert.match(text, /right-click \*\*Windows PowerShell\*\*, choose \*\*Run as administrator\*\*/);
   assert.ok(text.includes('```powershell\n' + r.commands.powershell.add + '\n```'));
   assert.ok(text.includes('```bat\n' + r.commands.cmd.add + '\n```'));
-  assert.match(text, /Then run `\/agent-chat firewall` again/);
+  assert.match(text, /for any program listening on those ports, not only Agent Chat\. Then run `\/agent-chat firewall` again/);
+  assert.doesNotMatch(text, /only for|-Program|program=|Copilot update/);
   assert.doesNotMatch(text, /<[^>]+>|\$[A-Za-z]/, 'no placeholders or variables');
   assert.match(hint(r), /Run `\/agent-chat firewall` for the exact command to run yourself/);
 });
 
-test('a rule for an older Copilot path is stale and the command replaces it in place, including a hand-made legacy rule', () => {
+test('a ports-only rule stays valid across Copilot updates; a program-scoped rule is replaced by a ports-only one', () => {
+  // The same ports-only rule matches whatever copilot.exe version runs Agent Chat.
+  for (const h of [host, 'C:\\Users\\Pat\\AppData\\Local\\copilot-sdk\\cli\\1.0.130-2\\copilot.exe'])
+    assert.equal(assessWindows(state({rules: [ours()]}), {host: h}).status, 'verified');
+  // A matching rule scoped to the current program still counts, but the check offers the ports-only replacement.
+  const scoped = assessWindows(state({rules: [ours({program: host.toUpperCase()})]}), {host});
+  assert.equal(scoped.status, 'verified-program');
+  assert.match(scoped.commands.powershell.add, /^Remove-NetFirewallRule -DisplayName 'Agent Chat inbound UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule .* -LocalPort 42800-42863 -Profile Public$/);
+  assert.match(instructions(scoped), /works today, but it is limited to the program .*stop working after the next one/);
+  assert.match(hint(scoped), /ports-only rule/);
+  // A rule for an older program path no longer admits anything: replaced, along with a hand-made legacy rule.
   const old = 'C:\\Users\\Pat\\AppData\\Local\\copilot-sdk\\cli\\1.0.120-1\\copilot.exe';
   const r = assessWindows(state({rules: [ours({program: old, profile: 'Private'}), ours({name: 'Agent Chat temporary inbound UDP', group: '', localPort: 'Any'})]}), {host});
-  assert.equal(r.status, 'stale');
+  assert.equal(r.status, 'mismatch');
   assert.deepEqual(r.profiles, ['Private', 'Public']);
   assert.match(r.commands.powershell.add, /^Remove-NetFirewallRule -DisplayName 'Agent Chat inbound UDP' -ErrorAction SilentlyContinue; Remove-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule .* -Profile Private,Public$/);
-  assert.match(r.commands.cmd.add, /^netsh advfirewall firewall delete rule name="Agent Chat inbound UDP" & netsh advfirewall firewall delete rule name="Agent Chat temporary inbound UDP" & netsh advfirewall firewall add rule .*profile=private,public enable=yes$/);
-  assert.ok(instructions(r).includes(`was made for ${old}, which no longer matches the current Copilot program ${host}`));
-  assert.match(hint(r), /earlier Copilot version/);
+  assert.match(r.commands.cmd.add, /^netsh advfirewall firewall delete rule name="Agent Chat inbound UDP" & netsh advfirewall firewall delete rule name="Agent Chat temporary inbound UDP" & netsh advfirewall firewall add rule .*localport=42800-42863 profile=private,public enable=yes$/);
+  assert.doesNotMatch(r.commands.powershell.add + r.commands.cmd.add, /-Program|program=/);
+  assert.ok(instructions(r).includes(`it is also limited to ${old}, which no longer runs Agent Chat`));
   assert.equal(assessWindows(state({rules: [ours({localPort: '50000-50019'})]}), {host}).status, 'mismatch');
 });
-
 test('no command when the firewall is off, policy ignores local rules, or a rule already allows it; Block rules are reported', () => {
   const off = assessWindows(state({profiles: on.map(p => ({...p, enabled: p.name === 'Public' ? 'False' : 'True'}))}), {host});
   assert.equal(off.status, 'off');
@@ -85,7 +95,6 @@ test('no command when the firewall is off, policy ignores local rules, or a rule
   assert.equal(blocked.status, 'recommended');
   assert.deepEqual(blocked.blocking, ['copilot.exe']);
   assert.match(instructions(blocked), /Warning: the Windows rule "copilot\.exe" blocks inbound traffic.*override/);
-  assert.equal(assessWindows(state(), {host: 'C:\\100%\\copilot.exe'}).status, 'unsupported-path');
 });
 
 test('the range is recorded only after a read-only check verifies the rule, and forgotten when the rule is gone', async () => {
@@ -96,11 +105,11 @@ test('the range is recorded only after a read-only check verifies the rule, and 
   try {
     assert.equal((await check({platform: 'win32', run: fake.run, host, env: {}, path})).status, 'recommended');
     assert.equal(existsSync(path), false);
-    rules = [ours({program: host.toUpperCase(), profile: 'Private, Public'})];
+    rules = [ours({profile: 'Private, Public'})];
     const verified = await check({platform: 'win32', run: fake.run, host, env: {}, path});
     assert.equal(verified.status, 'verified');
     assert.equal(verified.usingRange, '42800-42863');
-    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {range: '42800-42863', rule: 'Agent Chat inbound UDP', program: host});
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {range: '42800-42863', rule: 'Agent Chat inbound UDP'});
     assert.match(instructions(verified), /Verified: the rule "Agent Chat inbound UDP" allows inbound UDP to local ports 42800-42863.*Agent Chat uses ports 42800-42863/);
     // A disabled rule is not verified and the recorded range stays until the rule is gone.
     rules = [ours({enabled: 'False'})];
@@ -148,12 +157,12 @@ const parsePowerShell = script => new Promise((resolve, reject) => execFile(powe
 (error, stdout) => error ? reject(error) : resolve(Number(stdout.trim()))).stdin.end(script));
 
 test('the shown PowerShell parses without running it, and the real read-only check works', {skip: process.platform !== 'win32'}, async () => {
-  const c = windowsCommands({range: '42800-42863', profiles: ['Private', 'Public'], program: host, replace: true, legacy: true});
+  const c = windowsCommands({range: '42800-42863', profiles: ['Private', 'Public'], replace: true, legacy: true});
   for (const script of [READ, c.powershell.add, c.powershell.remove]) assert.equal(await parsePowerShell(script), 0, script.slice(0, 80));
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-fwreal-')));
   try {
     const r = await check({env: {}, path: join(dir, 'firewall.json')});
-    assert.ok(['off', 'policy', 'verified', 'allowed', 'recommended', 'stale', 'mismatch', 'unsupported-path'].includes(r.status), r.status);
+    assert.ok(['off', 'policy', 'verified', 'allowed', 'recommended', 'verified-program', 'mismatch'].includes(r.status), r.status);
     assert.equal(r.hostExecutable, process.execPath);
   } finally { await rm(dir, {recursive: true, force: true}); }
 });

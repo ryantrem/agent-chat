@@ -26,7 +26,7 @@ export function configuredPorts(env = process.env, path = setupPath()) {
   if (fromEnv) return {...fromEnv, source: PORTS_ENV};
   let saved, program;
   try { const data = JSON.parse(readFileSync(path, 'utf8')); saved = parsePortRange(data.range); program = data.program; } catch {}
-  // program: the host executable the rule was made for; a Copilot update changes it, making the rule stale.
+  // program: set only for an older rule scoped to the host executable, which a Copilot update makes stop matching.
   if (saved?.range) return {...saved, source: SETUP_SOURCE, ...(typeof program === 'string' && {program})};
 }
 

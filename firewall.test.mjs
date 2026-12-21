@@ -33,7 +33,9 @@ test('silence is reported neutrally, never blaming the local firewall, and point
   assert.deepEqual(verified.suggestedAction, {command: '/agent-chat firewall', verified: true, ports: '42800-42863'});
   assert.match(notObservedText(verified), /A verified firewall rule already allows Agent Chat's UDP ports 42800-42863; run `\/agent-chat firewall` to check/);
   assert.equal(ruleBlock(verified), '');
-  // Recorded for an older Copilot path: the check shows the replacement command.
+  // A ports-only rule records no program, so it stays verified across Copilot updates.
+  assert.equal(inboundUdpNotObserved(link(), {...win, failed: true, portRange: '42800-42863', portSource: 'firewall setup'}).suggestedAction.verified, true);
+  // Recorded for an older program-scoped rule on another Copilot path: the check shows the replacement command.
   const stale = inboundUdpNotObserved(link(), {...win, failed: true, portRange: '42800-42863', portSource: 'firewall setup', setupProgram: 'C:\\old\\copilot.exe'});
   assert.deepEqual(stale.suggestedAction, {command: '/agent-chat firewall', verified: false});
   // A same-subnet peer is no proof our candidates reached it, so the wording stays neutral.
