@@ -474,6 +474,10 @@ when you ask:
    `42800-42863` on the current network type (for example Public), plus any
    network type the rule already covers, **only for the program** that runs
    Agent Chat (the current `copilot.exe` path). Both conditions must match.
+   That program is the one that owns Agent Chat's UDP sockets: the desktop
+   app runs each extension as `...\copilot-sdk\cli\<version>\copilot.exe
+   extension_bootstrap.mjs`, and Agent Chat's server is a worker thread in
+   that process. With `node server.mjs --owner` it is that `node.exe`.
 2. After you approve, Windows shows one administrator (UAC) prompt.
 3. Agent Chat verifies the rule, records the range and program in
    `~/.peer-chat/firewall.json` and uses only those ports for new invitations

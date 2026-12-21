@@ -5,6 +5,12 @@ import { join } from 'node:path';
 // Optional fixed UDP port range for ICE host sockets, e.g. AGENT_CHAT_UDP_PORTS=50000-50019, so a
 // firewall rule can allow ports instead of the host program's versioned path. Unset keeps random ports.
 export const PORTS_ENV = 'AGENT_CHAT_UDP_PORTS';
+// The executable that owns Agent Chat's ICE sockets, which the Windows firewall rule is scoped to. In the
+// desktop app the extension runs as `<versioned cli dir>\copilot.exe extension_bootstrap.mjs` and the server
+// is a worker thread in that process, so this is the versioned copilot.exe; with `node server.mjs --owner`
+// it is that node.exe. Every firewall check compares against this one value.
+export const socketOwner = () => process.execPath;
+export const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 const MAX_SIZE = 1000;
 // The range `/agent-chat firewall allow` opens on Windows when AGENT_CHAT_UDP_PORTS is unset: below the
 // Windows dynamic range (49152+), so other programs' random ports never land in it.

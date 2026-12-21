@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { DEFAULT_RANGE, SETUP_SOURCE } from './udpports.mjs';
+import { DEFAULT_RANGE, SETUP_SOURCE, samePath, socketOwner } from './udpports.mjs';
 import { join } from 'node:path';
 
 // Diagnosis only; the cause is inferred, never observed. Changes happen only through winfirewall.mjs on request.
@@ -28,7 +28,7 @@ export function readNetworkProfiles(platform = process.platform) {
 // It never names the local firewall as the likely cause: that needs proof that the peer received
 // our candidates and sent checks to us, and the peer can only report over an already open channel.
 export function inboundUdpNotObserved(link, {failed = false, joining = false,
-  platform = process.platform, execPath = process.execPath, profiles = [], portRange, portSource, setupProgram} = {}) {
+  platform = process.platform, execPath = socketOwner(), profiles = [], portRange, portSource, setupProgram} = {}) {
   if (!link?.checks || !link.rawUdp?.length || link.selected) return;
   if (link.checks.requestsSent + link.checks.retransmissionsSent === 0) return;
   if (!failed && !(link.stage === 'ICE checks' && link.linkSeconds >= SILENT_SECONDS)) return;
@@ -51,7 +51,7 @@ export function inboundUdpNotObserved(link, {failed = false, joining = false,
     result.networkProfiles = profiles;
     // One-click setup: an in-app confirmation, then one Windows administrator prompt. Never run automatically.
     // A setup made for an older Copilot program path no longer applies: offer to renew it.
-    const setUp = portSource === SETUP_SOURCE && setupProgram?.toLowerCase() === execPath.toLowerCase();
+    const setUp = portSource === SETUP_SOURCE && samePath(setupProgram, execPath);
     result.suggestedAction = setUp
       ? {command: '/agent-chat firewall', ports: portRange, setUp: true}
       : {command: '/agent-chat firewall allow', ports: portRange ?? DEFAULT_RANGE, setUp: false, ...(portSource === SETUP_SOURCE && {renew: true})};

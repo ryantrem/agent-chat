@@ -4,7 +4,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { createChat } from './chat.mjs';
 import { serveOwner } from './owner-ipc.mjs';
 import { inboundUdpNotObserved, notObservedText, readNetworkProfiles, ruleBlock } from './firewall.mjs';
-import { SETUP_SOURCE, configuredPorts } from './udpports.mjs';
+import { SETUP_SOURCE, configuredPorts, samePath, socketOwner } from './udpports.mjs';
 import * as winFirewall from './winfirewall.mjs';
 import { PortServerTransport } from './worker-transport.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -132,7 +132,7 @@ async function firewall({action = 'status'}) {
 function firewallHint() {
   if (process.platform !== 'win32') return '';
   const ports = configuredPorts();
-  if (ports?.source === SETUP_SOURCE) return ports.program?.toLowerCase() === process.execPath.toLowerCase() ? ''
+  if (ports?.source === SETUP_SOURCE) return samePath(ports.program, socketOwner()) ? ''
     : " Agent Chat's Windows firewall rule was made for an earlier Copilot version and no longer applies. Run `/agent-chat firewall allow` to renew it (one confirmation and one Windows prompt).";
   if (!networkProfiles.some(p => p.category === 'Public')) return '';
   return ' This Windows network is Public, which may block peers from reaching Agent Chat. If a connection fails, `/agent-chat firewall allow` can allow it after your approval.';

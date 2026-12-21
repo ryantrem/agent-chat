@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DEFAULT_RANGE, PORTS_ENV, parsePortRange, setupPath } from './udpports.mjs';
+import { DEFAULT_RANGE, PORTS_ENV, parsePortRange, samePath, setupPath, socketOwner } from './udpports.mjs';
 
 // One-click Windows Defender Firewall setup. It runs only from an explicit /agent-chat firewall request,
 // after an in-app confirmation and then Windows' own administrator (UAC) prompt; nothing runs silently.
@@ -52,7 +52,7 @@ export function parseState(stdout) {
   return {rules, blocking: list(raw.blocking).map(n => short(n)), currentProfiles: current, policyIgnoresLocalRules: ignoringLocal};
 }
 
-export async function readState({run = powershell, host = process.execPath} = {}) {
+export async function readState({run = powershell, host = socketOwner()} = {}) {
   const {code, stdout} = await run(READ, {env: {AGENT_CHAT_HOST: host}});
   if (code !== 0) throw Error('Could not read Windows Defender Firewall settings');
   return parseState(stdout);
@@ -65,16 +65,15 @@ export function ruleProfiles(text) {
 }
 
 export const managedRule = state => state.rules.find(r => r.managed && r.name === RULE);
-const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 // The managed rule when it no longer names this host program, e.g. after a Copilot CLI update.
-export function staleRule(state, host = process.execPath) {
+export function staleRule(state, host = socketOwner()) {
   const rule = managedRule(state);
   return rule && !samePath(rule.program, host) ? rule : undefined;
 }
 
 // The rule to add: the configured range, on the current network types plus any the managed rule already
 // covers, so moving between a home (Private) and a public network needs at most one more approval.
-export function plan(state, env = process.env, host = process.execPath) {
+export function plan(state, env = process.env, host = socketOwner()) {
   const fromEnv = parsePortRange(env[PORTS_ENV]);
   if (fromEnv?.error) throw Error(fromEnv.error);
   const ports = fromEnv ?? parsePortRange(DEFAULT_RANGE);
@@ -128,7 +127,7 @@ const describe = ({range, profiles, program}) => `inbound UDP to local ports ${r
 
 // confirm(message) must show an in-app dialog and resolve true only on explicit approval. UAC alone is not
 // enough: administrators with UAC set to never notify would get no prompt at all.
-export async function allow({confirm, run = powershell, host = process.execPath, env = process.env, path = setupPath(), platform = process.platform} = {}) {
+export async function allow({confirm, run = powershell, host = socketOwner(), env = process.env, path = setupPath(), platform = process.platform} = {}) {
   check(platform === 'win32', 'Firewall setup is only needed on Windows.');
   const state = await readState({run, host});
   check(!state.policyIgnoresLocalRules.length, `Your organization's Group Policy ignores local firewall rules on ${state.policyIgnoresLocalRules.join(' and ')} networks, so Agent Chat cannot add one. Ask your IT administrator.`);
@@ -136,7 +135,7 @@ export async function allow({confirm, run = powershell, host = process.execPath,
   check(validProgram(host), 'Agent Chat cannot scope a firewall rule to this host program path.');
   const stale = staleRule(state, host);
   const replaced = stale ? ` It replaces the rule for ${stale.program ?? 'any program'}, which no longer matches after a Copilot update.` : rule.replaces.length ? ` It replaces the existing rule${rule.replaces.length > 1 ? 's' : ''} ${rule.replaces.map(n => `"${n}"`).join(', ')}.` : '';
-  const approved = await confirm(`Allow Agent Chat through Windows Defender Firewall?\n\nThis adds the rule "${RULE}": ${describe(rule)} (the Copilot runtime that runs Agent Chat). ` +
+  const approved = await confirm(`Allow Agent Chat through Windows Defender Firewall?\n\nThis adds the rule "${RULE}": ${describe(rule)} (the program that runs Agent Chat and owns its connections). ` +
     `Agent Chat uses only these ports for new connections.${replaced} ` +
     `Windows will then ask for administrator approval. Remove it anytime with /agent-chat firewall remove. After a Copilot update you will be asked to renew it.`);
   if (approved !== true) return {changed: false, outcome: 'declined', ...rule};
@@ -149,7 +148,7 @@ export async function allow({confirm, run = powershell, host = process.execPath,
   return {changed: true, outcome: 'allowed', ...rule, blocking: after.blocking};
 }
 
-export async function remove({confirm, run = powershell, host = process.execPath, path = setupPath(), platform = process.platform} = {}) {
+export async function remove({confirm, run = powershell, host = socketOwner(), path = setupPath(), platform = process.platform} = {}) {
   check(platform === 'win32', 'Firewall setup is only used on Windows.');
   const state = await readState({run, host});
   const forget = () => rmSync(path, {force: true});
@@ -164,7 +163,7 @@ export async function remove({confirm, run = powershell, host = process.execPath
   return {changed: true, outcome: 'removed'};
 }
 
-export async function report({run = powershell, host = process.execPath, platform = process.platform} = {}) {
+export async function report({run = powershell, host = socketOwner(), platform = process.platform} = {}) {
   if (platform !== 'win32') return {supported: false};
   const state = await readState({run, host});
   return {supported: true, rule: managedRule(state) ?? null, stale: !!staleRule(state, host), hostExecutable: host, otherRules: state.rules.filter(r => r.name !== RULE).map(r => r.name),

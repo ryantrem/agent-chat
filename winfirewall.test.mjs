@@ -51,7 +51,7 @@ test('allow asks in the app first, then elevates once, verifies the rule and rec
     assert.equal(result.outcome, 'allowed');
     assert.deepEqual([result.range, result.profiles], ['42800-42863', ['Public']]);
     assert.equal(messages.length, 1);
-    assert.ok(messages[0].includes(`inbound UDP to local ports 42800-42863 on Public networks, only for the program ${host} (the Copilot runtime that runs Agent Chat)`), messages[0]);
+    assert.ok(messages[0].includes(`inbound UDP to local ports 42800-42863 on Public networks, only for the program ${host} (the program that runs Agent Chat and owns its connections)`), messages[0]);
     assert.match(messages[0], /replaces the existing rule "Agent Chat temporary inbound UDP"/);
     assert.match(messages[0], /Windows will then ask for administrator approval\. Remove it anytime with \/agent-chat firewall remove/);
     const elevated = win.calls.filter(c => c.elevated);
