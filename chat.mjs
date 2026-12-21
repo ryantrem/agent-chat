@@ -369,7 +369,8 @@ export function createChat(notify, confirmFile, sessionRoot) {
       l.raw = watchRawSockets(pc.iceTransports[0]?.connection, l.raw);
       // Let symmetric-NAT peers reach our srflx candidate through a UPnP router mapping.
       // Mapping runs in the background: peers only check this candidate after the token handoff.
-      const mapping = mapReflexive(pc.iceTransports[0]?.connection.localCandidates ?? []).catch(() => ({release() {}}));
+      const mapping = mapReflexive(pc.iceTransports[0]?.connection.localCandidates ?? [],
+        {helperPorts: udpPorts?.range && {range: udpPorts.range, lock: gatherInRange}}).catch(() => ({release() {}}));
       l.upnp = {release: () => void mapping.then(m => m.release())};
       check(links.has(l), 'Negotiation cancelled');
       const sdp = pc.localDescription?.sdp;

@@ -14,6 +14,32 @@ export function parsePortRange(value) {
   return {range: [min, max], label: `${min}-${max}`};
 }
 
+const attempt = (create, address, port) => new Promise(resolve => {
+  const socket = create();
+  const fail = () => { try { socket.close(); } catch {} resolve(undefined); };
+  socket.once('error', fail);
+  try { socket.bind({address, port}, () => { socket.off('error', fail); resolve(socket); }); }
+  catch { fail(); }
+});
+
+// Binds a new socket from create() to address on a free port in range and returns it.
+// Scans down from the top because werift scans up from the bottom for ICE sockets, so these
+// short-lived helper sockets rarely take a port ICE wants next. Callers hold the gather lock.
+export async function bindInRange(create, address, [min, max]) {
+  for (let port = max; port >= min; port--) {
+    if (address !== '0.0.0.0') {
+      // Windows lets a specific bind coexist with a wildcard socket and take its traffic: skip
+      // ports any wildcard socket, such as another link's ICE socket, already holds.
+      const probe = await attempt(create, '0.0.0.0', port);
+      if (!probe) continue;
+      await new Promise(r => probe.close(r));
+    }
+    const socket = await attempt(create, address, port);
+    if (socket) return socket;
+  }
+  throw Error(`No free UDP port in ${PORTS_ENV}`);
+}
+
 // Runs gathers one at a time: werift probes a free port before binding it, so concurrent
 // gathers in one range could otherwise pick the same port.
 export function serialize() {

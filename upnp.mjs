@@ -1,5 +1,6 @@
 import dgram from 'node:dgram';
 import { networkInterfaces } from 'node:os';
+import { bindInRange } from './udpports.mjs';
 
 // Best-effort UPnP IGD port mapping so peers behind symmetric NAT can reach our server-reflexive candidate.
 // Discovery is bound per interface because multi-homed hosts (hotspot, Hyper-V, VPN adapters) may
@@ -32,10 +33,31 @@ export function orderInterfaces(locals, preferred) {
   return [...locals].sort((a, b) => rank(a) - rank(b));
 }
 
+// With a fixed port range (ports: {range, lock}), helper sockets bind inside it while holding
+// the ICE gather lock, so every UDP socket Agent Chat opens stays in the configured range.
+const udp4 = () => dgram.createSocket({type: 'udp4', reuseAddr: false});
+async function helperSockets(addresses, ports) {
+  if (!ports?.range) return addresses.map(address => {
+    const socket = udp4();
+    return new Promise(resolve => {
+      socket.once('error', () => { try { socket.close(); } catch {} resolve(undefined); });
+      socket.bind({address, port: 0}, () => resolve(socket));
+    });
+  });
+  const bound = await ports.lock(async () => {
+    const result = [];
+    for (const address of addresses) result.push(await bindInRange(udp4, address, ports.range).catch(() => undefined));
+    return result;
+  });
+  return bound.map(s => Promise.resolve(s));
+}
+
 // The local address the OS would use toward host; a connected UDP socket sends nothing.
-export function routeSource(host) {
+export async function routeSource(host, ports) {
+  const [pending] = await helperSockets(['0.0.0.0'], ports);
+  const s = await pending;
+  if (!s) return undefined;
   return new Promise(resolve => {
-    const s = dgram.createSocket('udp4');
     const done = value => { try { s.close(); } catch {} resolve(value); };
     s.on('error', () => done(undefined));
     try { s.connect(9, host, () => { try { done(s.address().address); } catch { done(undefined); } }); }
@@ -46,7 +68,8 @@ export function routeSource(host) {
 // Sends M-SEARCH from a socket bound to each interface, resending every interval until timeout.
 // Each new reply goes to onResponse(response, stop); the search ends early only when the caller
 // calls stop, so an unusable reply heard first cannot end it. Returns [{location, local}].
-export function search(locals, {timeout = 2500, interval = 800, onResponse = () => {}, target = SSDP} = {}) {
+export async function search(locals, {timeout = 2500, interval = 800, onResponse = () => {}, target = SSDP, ports} = {}) {
+  const bindings = await helperSockets(locals.map(l => l.address), ports);
   return new Promise(resolve => {
     const sockets = [], responses = [];
     let finished = false, rounds = 0;
@@ -56,6 +79,7 @@ export function search(locals, {timeout = 2500, interval = 800, onResponse = () 
       clearTimeout(timer);
       clearInterval(resend);
       for (const {socket} of sockets) try { socket.close(); } catch {}
+      for (const b of bindings) b.then(s => { try { s?.close(); } catch {} });
       resolve(responses);
     };
     const timer = setTimeout(finish, timeout);
@@ -64,9 +88,9 @@ export function search(locals, {timeout = 2500, interval = 800, onResponse = () 
       rounds++;
       for (const {socket, ready} of sockets) if (ready()) for (const st of DEVICES) socket.send(message(st), target.port, target.address, () => {});
     };
-    for (const local of locals) {
-      const socket = dgram.createSocket({type: 'udp4', reuseAddr: false});
-      let bound = false;
+    for (const [i, local] of locals.entries()) bindings[i].then(socket => {
+      if (!socket || finished) return;
+      let bound = true;
       sockets.push({socket, ready: () => bound});
       socket.on('error', () => { bound = false; try { socket.close(); } catch {} });
       socket.on('message', m => {
@@ -76,19 +100,16 @@ export function search(locals, {timeout = 2500, interval = 800, onResponse = () 
         responses.push(response);
         try { onResponse(response, finish); } catch {}
       });
-      socket.bind({address: local.address, port: 0}, () => {
-        try {
-          if (target === SSDP) {
-            socket.setMulticastInterface(local.address);
-            // Never hear this host's own SSDP service, such as a hotspot's gateway.
-            socket.setMulticastLoopback(false);
-            socket.setMulticastTTL(2);
-          }
-          bound = true;
-          for (const st of DEVICES) socket.send(message(st), target.port, target.address, () => {});
-        } catch { try { socket.close(); } catch {} }
-      });
-    }
+      try {
+        if (target === SSDP) {
+          socket.setMulticastInterface(local.address);
+          // Never hear this host's own SSDP service, such as a hotspot's gateway.
+          socket.setMulticastLoopback(false);
+          socket.setMulticastTTL(2);
+        }
+        for (const st of DEVICES) socket.send(message(st), target.port, target.address, () => {});
+      } catch { bound = false; try { socket.close(); } catch {} }
+    });
     const resend = setInterval(() => { if (rounds < 2) sendAll(); }, interval);
     if (!locals.length) finish();
   });
@@ -142,14 +163,14 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
     return {ignored: offHost ? 'control URL on another host' : 'no WAN service'};
   }
 
-  async function discover(preferred) {
+  async function discover(preferred, ports) {
     const locals = interfaces();
     const searched = orderInterfaces(locals, preferred);
     if (!searched.length) return {gateway: null, searched, reason: 'no IPv4 network interfaces'};
     const wanted = new Set(preferred.filter(a => locals.some(l => l.address === a)));
     const checks = [], usable = [], ignored = [];
     // Each reply is fully validated, including its description, before it may end the search.
-    const responses = await find(searched, {onResponse(response, stop) {
+    const responses = await find(searched, {ports, onResponse(response, stop) {
       checks.push(describe(response, locals).catch(() => ({ignored: 'description unavailable'})).then(result => {
         if (result.gateway) {
           usable.push(result.gateway);
@@ -165,11 +186,11 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
     return {gateway: null, searched, reason: responses.length ? 'no usable gateway answered' : 'no gateway answered', ...extra};
   }
 
-  async function findGateway(preferred) {
+  async function findGateway(preferred, ports) {
     const t = now();
     if (cache && t < cache.until && (cache.gateway ? interfaces().some(l => l.address === cache.gateway.local.address)
       : preferred.every(a => cache.preferred.includes(a)))) return cache;
-    inflight ??= discover(preferred).then(result => {
+    inflight ??= discover(preferred, ports).then(result => {
       cache = {...result, preferred, until: now() + (result.gateway ? positiveTtl : negativeTtl)};
       return cache;
     }).finally(() => { inflight = undefined; });
@@ -190,16 +211,17 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
   const none = {ports: [], release() {}};
   const report = (state, extra = {}) => { last = {enabled: true, state, checkedAt: new Date(now()).toISOString(), ...extra}; };
 
-  // candidates: werift local candidates. Returns a release function and the mapped external ports.
-  async function mapReflexive(candidates, lease = 900) {
+  // candidates: werift local candidates; helperPorts: optional {range, lock} for discovery sockets.
+  // Returns a release function and the mapped external ports.
+  async function mapReflexive(candidates, {lease = 900, helperPorts} = {}) {
     if (process.env.PEER_CHAT_UPNP === '0') { last = {enabled: false, state: 'disabled'}; return none; }
     const srflx = candidates.filter(c => c.type === 'srflx' && c.transport?.toLowerCase() === 'udp' &&
       ipv4(c.host) && c.port && c.relatedPort && (ipv4(c.relatedAddress) || WILDCARD.has(c.relatedAddress)));
     if (!srflx.length) { report('no server-reflexive candidate'); return none; }
     // A wildcard ICE socket sends from whichever interface the OS routes through.
-    const bases = await Promise.all(srflx.map(c => WILDCARD.has(c.relatedAddress) ? route(c.host) : c.relatedAddress));
+    const bases = await Promise.all(srflx.map(c => WILDCARD.has(c.relatedAddress) ?     route(c.host, helperPorts) : c.relatedAddress));
     const preferred = [...new Set(bases.filter(ipv4))];
-    const found = await findGateway(preferred);
+        const found = await findGateway(preferred, helperPorts);
     const searched = found.searched.map(l => l.name);
     const nameOf = address => interfaces().find(l => l.address === address)?.name ?? 'unknown interface';
     const g = found.gateway;

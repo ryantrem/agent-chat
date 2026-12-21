@@ -135,6 +135,26 @@ test('search resends, and only the caller stop ends it, so an earlier unusable r
   } finally { responder.close(); }
 });
 
+test('with a port range, discovery sockets bind inside it under the gather lock', async () => {
+  const responder = dgram.createSocket('udp4');
+  const sources = [];
+  responder.on('message', (m, from) => sources.push(from.port));
+  await new Promise(resolve => responder.bind(0, '127.0.0.1', resolve));
+  // A random high range, with its top port taken, so the search must step down to the next free one.
+  const min = 42000 + Math.floor(Math.random() * 500) * 20, max = min + 9;
+  const taken = dgram.createSocket('udp4');
+  await new Promise(resolve => taken.bind(max, '0.0.0.0', resolve));
+  let locked = 0;
+  try {
+    const local = {name: 'loopback', address: '127.0.0.1', netmask: '255.0.0.0'};
+    await search([local], {target: {address: '127.0.0.1', port: responder.address().port}, interval: 100, timeout: 300,
+      ports: {range: [min, max], lock: async task => { locked++; return task(); }}});
+    assert.equal(locked, 1);
+    assert.ok(sources.length > 0, 'the search was sent');
+    assert.deepEqual([...new Set(sources)], [max - 1]);
+  } finally { responder.close(); taken.close(); }
+});
+
 test('an unusable reply heard first does not hide the router that answers later', async () => {
   const router = fakeRouter();
   const hotspot = `<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
