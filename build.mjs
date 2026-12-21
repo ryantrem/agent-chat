@@ -53,6 +53,9 @@ for (const file of ['README.md', 'skills/agent-chat/SKILL.md']) entries[file] = 
 entries['THIRD_PARTY_NOTICES.txt'] = Buffer.from(notices.join('\n\n'));
 const {name, displayName, version, type, engines} = JSON.parse(await readFile('package.json', 'utf8'));
 entries['package.json'] = Buffer.from(JSON.stringify({name, displayName, version, private: true, type, engines}, null, 2));
+// Text entries use LF so Windows (CRLF checkouts) and macOS builds produce the same bytes.
+for (const file of ['README.md', 'skills/agent-chat/SKILL.md', 'THIRD_PARTY_NOTICES.txt'])
+  entries[file] = Buffer.from(entries[file].toString('utf8').replace(/\r\n/g, '\n'));
 // Fixed entry times make rebuilds of the same source byte-identical. DOS times store local date
 // components, so build the date from local components to get the same bytes in every time zone.
 const zip = zipSync(entries, {level: 9, mtime: new Date(2026, 0, 1)});
