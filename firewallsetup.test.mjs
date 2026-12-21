@@ -163,7 +163,9 @@ test('a recorded setup range is used for new links without a restart and shown i
   await mkdir(join(dir, '.peer-chat'), {recursive: true});
   const client = new Client({name: 'firewall test', version: '1'});
   await client.connect(new StdioClientTransport({command: process.execPath, args: [fileURLToPath(new URL('./server.mjs', import.meta.url))],
-    env: {...process.env, HOME: dir, USERPROFILE: dir, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: ''}}));
+    // A simulated check, so the real one (which forgets the range when no rule exists here) cannot race the test.
+    env: {...process.env, HOME: dir, USERPROFILE: dir, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
+      AGENT_CHAT_TEST_FIREWALL: JSON.stringify({state: {platform: 'win32', status: 'off'}})}}));
   const call = async (action, args = {}) => {
     const r = await client.callTool({name: 'peer_' + action, arguments: args});
     if (r.isError) throw Error(r.content[0].text);
@@ -183,6 +185,48 @@ test('a recorded setup range is used for new links without a restart and shown i
     await assert.rejects(call('invite'), new RegExp(`No free UDP port in Agent Chat's firewall port range ${base}-${base + 1}`));
   } finally {
     await client.close().catch(() => {});
+    await rm(dir, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
+test('a firewall hint missed by a fast create is delivered once through peer_read, and an early check is shown inline', {timeout: 60000}, async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-hint-')));
+  const state = {platform: 'win32', status: 'recommended'};
+  const open = async delayMs => {
+    const client = new Client({name: 'hint test', version: '1'});
+    const notices = [];
+    client.fallbackNotificationHandler = async n => { if (n.method === 'notifications/message') notices.push(n.params.data); };
+    await client.connect(new StdioClientTransport({command: process.execPath, args: [fileURLToPath(new URL('./server.mjs', import.meta.url))],
+      env: {...process.env, HOME: dir, USERPROFILE: dir, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
+        AGENT_CHAT_TEST_FIREWALL: JSON.stringify({delayMs, state})}}));
+    const call = async (action, args = {}) => {
+      const r = await client.callTool({name: 'peer_' + action, arguments: args});
+      if (r.isError) throw Error(r.content[0].text);
+      return JSON.parse(r.content[0].text);
+    };
+    return {client, call, notices};
+  };
+  const slow = await open(1500), fast = await open(0);
+  try {
+    const created = await slow.call('create', {name: 'Host'});
+    assert.doesNotMatch(created.nextStep, /agent-chat firewall/, 'the check had not finished yet');
+    for (const end = Date.now() + 10000; !slow.notices.includes('inbox-ready') && Date.now() < end;) await new Promise(r => setTimeout(r, 100));
+    assert.ok(slow.notices.includes('inbox-ready'), 'the owed hint wakes the client');
+    assert.equal((await slow.call('status')).unread, 1, 'status counts it so the desktop wake drains it');
+    const {events} = await slow.call('read');
+    assert.deepEqual(events.map(e => e.status), ['Firewall check']);
+    assert.match(events[0].announcement, /^💬 Your firewall may block peers .*Run `\/agent-chat firewall`/);
+    assert.equal((await slow.call('status')).unread, 0);
+    assert.equal((await slow.call('read')).events.length, 0, 'delivered once');
+    assert.doesNotMatch((await slow.call('invite')).nextStep, /agent-chat firewall/, 'not repeated inline');
+
+    await fast.call('create', {name: 'Guest'});
+    // Once the check has finished, the next create, join or invite reply shows the hint inline instead.
+    await new Promise(r => setTimeout(r, 300));
+    assert.match((await fast.call('invite')).nextStep, /Run `\/agent-chat firewall`/);
+    assert.equal((await fast.call('read')).events.length, 0, 'an inline hint is not delivered again');
+  } finally {
+    for (const p of [slow, fast]) await p.client.close().catch(() => {});
     await rm(dir, {recursive: true, force: true}).catch(() => {});
   }
 });

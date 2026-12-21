@@ -519,8 +519,11 @@ Defender Firewall with Advanced Security.
 `/agent-chat create`, `/agent-chat join` and `/agent-chat invite` mention
 `/agent-chat firewall` once when a background read-only check found a rule
 likely needed. In the desktop app that check runs 10 seconds after Agent Chat
-starts, or at the first create, join or invite. The "No inbound UDP observed"
-diagnosis also points to it.
+starts, or at the first create, join or invite. The check never delays those
+commands: if it is still running when one replies, the hint is delivered as
+soon as the check finishes, once, as a **Firewall check** item through the
+usual Agent Chat wake (`peer_read`). The "No inbound UDP observed" diagnosis
+also points to it.
 
 **After a Copilot update.** The program path is versioned, so an update makes
 the rule stale: it names the old path and no longer admits anything. The check

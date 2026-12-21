@@ -19,11 +19,12 @@ const examplePath = join(homedir(), 'Downloads', 'example.txt');
 
 const requestServer = new AsyncLocalStorage();
 let active;
-const chat = createChat((data = 'inbox-ready') => {
+function notifyClient(data = 'inbox-ready') {
   if (!active) return;
   active.sendLoggingMessage({level: 'notice', logger: 'agent-chat', data})
     .catch(e => console.error('Could not deliver inbox notification:', e.message));
-}, async (message, review) => {
+}
+const chat = createChat(notifyClient, async (message, review) => {
   const server = requestServer.getStore();
   if (!server.getClientCapabilities()?.elicitation) throw Error('Interactive file confirmation unavailable');
   if (review) {
@@ -116,10 +117,17 @@ const joinCommand = offer => `/agent-chat join <your-display-name> ${offer}`;
 // startup in the desktop adapter's worker, otherwise on the first create, join or invite. It never changes a
 // firewall; /agent-chat firewall shows literal commands for the user to run themselves.
 let firewallState, firewallCheck;
-const refreshFirewall = () => firewallSetup.check().then(r => { firewallState = r; return r; });
+// AGENT_CHAT_TEST_FIREWALL={"delayMs":n,"state":{...}} simulates a slow check result in tests.
+const testFirewall = process.env.AGENT_CHAT_TEST_FIREWALL ? JSON.parse(process.env.AGENT_CHAT_TEST_FIREWALL) : undefined;
+const refreshFirewall = () => (testFirewall
+  ? new Promise(r => setTimeout(() => r(testFirewall.state), testFirewall.delayMs ?? 0))
+  : firewallSetup.check()).then(r => { firewallState = r; return r; });
 function startFirewallCheck() {
-  if (!['win32', 'darwin'].includes(process.platform)) return;
-  firewallCheck ??= refreshFirewall().catch(() => {});
+  if (!testFirewall && !['win32', 'darwin'].includes(process.platform)) return;
+  firewallCheck ??= refreshFirewall().then(() => {
+    // A create, join or invite replied before the check finished: deliver its hint as an inbox item instead.
+    if (hintOwed && !hintShown && firewallSetup.hint(firewallState)) { hintReady = true; notifyClient(); }
+  }).catch(() => {});
   return firewallCheck;
 }
 // Delayed so short-lived adapters, such as during session reloads, never start a check.
@@ -128,13 +136,23 @@ async function firewall() {
   const result = await refreshFirewall();
   return {...result, instructions: firewallSetup.instructions(result)};
 }
-// Mentioned once per process, so repeated invites stay brief.
-let hintShown = false;
+// Mentioned once per process, so repeated invites stay brief. If the check is still running when create,
+// join or invite replies, the hint is owed and arrives later through peer_read, never silently dropped.
+let hintShown = false, hintOwed = false, hintReady = false;
 function firewallHint() {
-  const text = hintShown ? '' : firewallSetup.hint(firewallState);
+  if (hintShown) return '';
+  const text = firewallSetup.hint(firewallState);
   if (text) hintShown = true;
+  else if (!firewallState && firewallCheck) hintOwed = true;
   return text;
-}function fileAnnouncement(file) {
+}
+function takeOwedHint() {
+  if (!hintReady || hintShown) return '';
+  hintShown = true;
+  hintReady = false;
+  return firewallSetup.hint(firewallState);
+}
+function fileAnnouncement(file) {
   const request = `Save ${JSON.stringify(file.name)} from ${file.from} (receipt #${file.receipt})`;
   const fence = '`'.repeat(Math.max(1, ...((file.path ?? request).match(/`+/g) ?? []).map(run => run.length + 1)));
   if (file.path) return `💬 ${file.from} sent a file (${file.size} bytes). Saved${file.custom ? '' : ' in Library > Folders > Session files'}: ${fence}${file.path}${fence}`;
@@ -262,6 +280,12 @@ async function attach(transport, persistent, socket) {
         server.notification({method: 'notifications/progress', params: {progressToken, progress, total}})
           .catch(() => console.error('Could not report transfer progress'));
       }});
+      // An owed firewall hint counts as unread so the desktop wakes the agent, and peer_read delivers it once.
+      if (action === 'status' && hintReady && !hintShown) result.unread = (result.unread ?? 0) + 1;
+      if (action === 'read' && hintReady && !hintShown) {
+        const owed = takeOwedHint();
+        if (owed) result.events.push({status: 'Firewall check', announcement: `💬${owed}`});
+      }
       result.nextStep = guidance(action, result, args);
       return {content: [{type: 'text', text: JSON.stringify(result)}]};
     } catch (e) {
