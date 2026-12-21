@@ -195,7 +195,7 @@ remains on the clipboard. Never use a separate clipboard tool.
   replies with their reason.
   If `connection` or `lastFailure` has `inboundUdpNotObserved`, relay its
   `diagnosis` to the user: no inbound UDP was observed and the cause is only
-  inferred. Do not claim a firewall unless `localFirewallLikely` is true. If
+  inferred. Never call a local firewall the likely cause. If
   `suggestedRule` is present, show its `add` and `remove` commands unchanged
   in one powershell code block, with the diagnosis's condition for trying it,
   for the user to run and later remove in an elevated PowerShell. Never run

@@ -442,12 +442,14 @@ Windows, Windows Defender Firewall) or the peer's packets not reaching this
 machine (the peer's NAT or firewall, or a router in between). A peer behind
 symmetric NAT, such as a cloud VM, also sees zero inbound UDP when it cannot
 receive the other side's checks, so silence alone does not show a local
-firewall. Only when the peer is a different host on this machine's subnet
-(no NAT in between) does it set `localFirewallLikely`. It names the host
-program (`hostExecutable`, the Copilot runtime that runs Agent Chat) and, on
-Windows, the network profiles and a temporary `suggestedRule`. Without
-`localFirewallLikely`, try it only if the peer's `/agent-chat status` shows ICE
-requests sent and raw UDP received from you. The rule allows inbound UDP for
+firewall. The report never names the local firewall as the likely cause:
+that would need proof that the peer received this side's candidates and sent
+checks to it, and the peer can only report over an already open connection.
+It names the host program (`hostExecutable`, the Copilot runtime that runs
+Agent Chat) and, on Windows, the network profiles and a temporary
+`suggestedRule`. Try the rule only if the peer's `/agent-chat status` shows
+ICE requests sent and raw UDP received from this side (`localFirewallEvidence`).
+The rule allows inbound UDP for
 that program only, on the current network profile only, and comes with its
 removal command:
 

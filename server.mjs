@@ -3,7 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createChat } from './chat.mjs';
 import { serveOwner } from './owner-ipc.mjs';
-import { inboundUdpNotObserved, notObservedText, readNetworkProfiles, ruleBlock, sameLanPeer } from './firewall.mjs';
+import { inboundUdpNotObserved, notObservedText, readNetworkProfiles, ruleBlock } from './firewall.mjs';
 import { PortServerTransport } from './worker-transport.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpath, lstat } from 'node:fs/promises';
@@ -100,7 +100,7 @@ function summarizeChecks(report, failed = false) {
   for (const link of report?.links ?? []) {
     const c = link.checks;
     if (!c) continue;
-    const silent = inboundUdpNotObserved(link, {failed, joining: report.since?.startsWith('join'), sameLan: sameLanPeer(link), profiles: networkProfiles});
+    const silent = inboundUdpNotObserved(link, {failed, joining: report.since?.startsWith('join'), profiles: networkProfiles});
     if (silent) report.inboundUdpNotObserved ??= {...silent, diagnosis: notObservedText(silent)};
     link.checkSummary = `ICE sent/received: requests ${c.requestsSent}/${c.requestsReceived} (+${c.retransmissionsSent} sent retries), responses ${c.responsesSent}/${c.responsesReceived}; rechecks ${link.rechecks}; pairs succeeded/nominated ${c.succeeded}/${c.nominated}.` +
       (link.rawUdp?.length ? ` Raw UDP received ${link.rawUdp.reduce((n, s) => n + s.rawRx, 0)} (${link.rawUdp.reduce((n, s) => n + s.rawRxUnknownSource, 0)} from unknown sources) on ${link.rawUdp.length} sockets.` : '');

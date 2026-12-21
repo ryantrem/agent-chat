@@ -7,18 +7,19 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { inboundUdpNotObserved, notObservedText, ruleBlock, sameLanPeer } from './firewall.mjs';
+import { inboundUdpNotObserved, notObservedText, ruleBlock } from './firewall.mjs';
 
 const exe = 'C:\\Users\\Pat O\'Neil\\AppData\\Local\\Programs\\GitHub Copilot\\app-1.2.3\\copilot.exe';
 const link = (over = {}) => ({stage: 'ICE checks', linkSeconds: 40, selected: null,
   checks: {requestsSent: 8, retransmissionsSent: 24}, rawUdp: [{rawRx: 0}, {rawRx: 0}], ...over});
 const win = {platform: 'win32', execPath: exe, profiles: [{interface: 'Wi-Fi', category: 'Public'}]};
 
-test('silence across NAT is reported neutrally, with a conditional, temporary and narrow rule', () => {
+test('silence is reported neutrally, never blaming the local firewall, with a conditional, temporary and narrow rule', () => {
   const d = inboundUdpNotObserved(link(), {...win, failed: true});
   assert.equal(d.inboundUdpNotObserved, true);
   assert.equal(d.inferred, true);
-  assert.equal(d.localFirewallLikely, false);
+  assert.equal('localFirewallLikely' in d, false);
+  assert.match(d.localFirewallEvidence, /peer's \/agent-chat status shows ICE requests sent and raw UDP received/);
   assert.equal(d.hostExecutable, exe);
   assert.equal(d.suggestedRule.add, `New-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP' -Direction Inbound -Action Allow -Protocol UDP -Program 'C:\\Users\\Pat O''Neil\\AppData\\Local\\Programs\\GitHub Copilot\\app-1.2.3\\copilot.exe' -Profile Public`);
   assert.equal(d.suggestedRule.remove, `Remove-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP'`);
@@ -28,8 +29,9 @@ test('silence across NAT is reported neutrally, with a conditional, temporary an
   assert.doesNotMatch(text, /likely cause/i);
   assert.match(ruleBlock(d), /New-NetFirewallRule[\s\S]*# Remove it when done:\nRemove-NetFirewallRule/);
 
-  const lan = inboundUdpNotObserved(link(), {...win, failed: true, sameLan: true});
-  assert.match(notObservedText(lan), /local network, so the likely cause is a local firewall/);
+  // A same-subnet peer is no proof our candidates reached it, so the wording stays neutral.
+  const sameLan = link({pairDetail: ['host:192.168.88.8:5000->host:192.168.88.17:6000 3 tx1+0 rx0 rsp0']});
+  assert.doesNotMatch(notObservedText(inboundUdpNotObserved(sameLan, {...win, failed: true})), /likely cause/i);
   assert.match(notObservedText(inboundUdpNotObserved(link(), {...win, failed: true, joining: true})), /inviter never ran the accept command/);
   const mac = inboundUdpNotObserved(link(), {platform: 'darwin', execPath: '/Applications/Copilot', failed: true});
   assert.equal(mac.suggestedRule, undefined);
@@ -45,14 +47,6 @@ test('no report when any UDP arrived, nothing was sent, a pair was selected or c
   assert.ok(inboundUdpNotObserved(link({linkSeconds: 16}), win), 'a long silent check reports before failure');
 });
 
-test('only a different host on our subnet counts as a same-LAN peer', () => {
-  const locals = {'Wi-Fi': [{family: 'IPv4', address: '192.168.88.8', netmask: '255.255.255.0'}]};
-  const pair = remote => ({pairDetail: [`host:192.168.88.8:5000->host:${remote}:6000 3 tx1+0 rx0 rsp0`]});
-  assert.equal(sameLanPeer(pair('192.168.88.17'), locals), true);
-  assert.equal(sameLanPeer(pair('192.168.88.8'), locals), false, 'this machine');
-  assert.equal(sameLanPeer(pair('10.1.2.3'), locals), false, 'another network');
-  assert.equal(sameLanPeer({pairDetail: ['host:192.168.88.8:5000->srflx:192.168.88.17:6000 3']}, locals), false);
-});
 test('a join whose checks get no inbound UDP at all reports no inbound UDP observed in status and the notice', {timeout: 120000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-firewall-')));
   const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0',

@@ -110,7 +110,9 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
 
     // Desktop disposed the first resumed instance mid-send; a surviving instance must still notify.
     const disposed = start({FAKE_SEND: 'fail'});
-    await sleep(100);
+    // Start the survivor once the disposed instance has claimed the loss, as in the desktop case.
+    for (const end = Date.now() + 10000; Date.now() < end; await sleep(50))
+      if ((await readdir(root)).includes('agent-chat-membership-lost-v1.json')) break;
     const survivor = start();
     // The survivor waits for the disposed instance to release the notice lock; allow for a loaded machine.
     for (const end = Date.now() + 10000; !survivor.sends.length && Date.now() < end;) await sleep(100);
