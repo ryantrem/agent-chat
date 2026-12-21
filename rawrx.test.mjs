@@ -58,3 +58,49 @@ test('attaches to the real werift ICE sockets', async () => {
     await pc.close();
   }
 });
+
+test('connected peers keep reporting raw UDP counts in status', {timeout: 120000}, async () => {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const { mkdtemp, realpath, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-rawrx-')));
+  const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0'};
+  const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
+  const clients = [];
+  const open = async () => {
+    const c = new Client({name: 'rawrx status test', version: '1'});
+    await c.connect(new StdioClientTransport({command: process.execPath, args: [server], env}));
+    clients.push(c);
+    return c;
+  };
+  const call = async (c, action, args = {}) => {
+    const r = await c.callTool({name: 'peer_' + action, arguments: args});
+    if (r.isError) throw Error(r.content[0].text);
+    return JSON.parse(r.content[0].text);
+  };
+  try {
+    const host = await open(), guest = await open();
+    await call(host, 'create', {name: 'Host'});
+    const {offer} = await call(host, 'invite');
+    const {answer} = await call(guest, 'join', {name: 'Guest', offer});
+    await call(host, 'accept', {answer});
+    const connected = async c => (await call(c, 'status')).peers.some(p => p.member && p.direct);
+    for (const end = Date.now() + 60000; !(await connected(host) && await connected(guest)); await sleep(200))
+      assert.ok(Date.now() < end, 'members connect');
+    await call(guest, 'send', {to: 'Host', text: 'hello'});
+    for (const c of [host, guest]) {
+      const status = await call(c, 'status');
+      assert.equal(status.connection, undefined, 'no pending join');
+      const peer = status.peers.find(p => p.member && p.direct);
+      assert.ok(peer.rawUdp.length > 0, 'a connected link reports its ICE sockets');
+      assert.ok(peer.rawUdp.reduce((n, s) => n + s.rawRx, 0) > 0, 'traffic was counted');
+      assert.ok(peer.rawUdp.every(s => Number.isInteger(s.rawRxUnknownSource) && Array.isArray(s.recentUnknown)));
+    }
+  } finally {
+    await Promise.all(clients.map(c => c.close().catch(() => {})));
+    await rm(home, {recursive: true, force: true}).catch(() => {});
+  }
+});

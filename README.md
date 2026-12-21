@@ -429,7 +429,8 @@ Each link report also includes `rawUdp`, one entry per ICE UDP socket:
 parsing, `rawRxUnknownSource` counts those from addresses that are not a
 known remote candidate or the selected pair, and `recentUnknown` lists the
 last five such sources with timestamps. Its `checkSummary` ends with the
-totals. If the peer's checks are sent but `rawRx` stays at zero, the packets
+totals. Each entry in `peer_status` `peers` also carries `rawUdp`, so the
+counts stay visible while a link is connected. If the peer's checks are sent but `rawRx` stays at zero, the packets
 are dropped before reaching this process (for example by a router or the OS
 firewall). Counting does not change delivery.
 

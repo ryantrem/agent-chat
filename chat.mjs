@@ -654,7 +654,11 @@ export function createChat(notify, confirmFile, sessionRoot) {
       offer: includeInvitations ? l.offer : undefined,
       expiresAt: l.deadline && new Date(l.deadline).toISOString()})),
     queued: queue.map(l => ({invitation: l.number, name: l.name})),
-    peers: [...links].filter(l => l.peer).map(l => ({peer: l.peer, name: l.name, member: !!l.member, direct: l.open ? direct(l.pc) : false})),
+    peers: [...links].filter(l => l.peer).map(l => {
+      const ice = l.pc.iceTransports[0]?.connection;
+      if (ice) l.raw = watchRawSockets(ice, l.raw);
+      return {peer: l.peer, name: l.name, member: !!l.member, direct: l.open ? direct(l.pc) : false, rawUdp: rawReport(l.raw)};
+    }),
     files: files.list(), unread: inbox.length + files.waiting(),
     upnp: upnpStatus()
   });
