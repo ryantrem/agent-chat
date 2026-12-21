@@ -28,7 +28,7 @@ export function readNetworkProfiles(platform = process.platform) {
 // It never names the local firewall as the likely cause: that needs proof that the peer received
 // our candidates and sent checks to us, and the peer can only report over an already open channel.
 export function inboundUdpNotObserved(link, {failed = false, joining = false,
-  platform = process.platform, execPath = process.execPath, profiles = [], portRange, portSource} = {}) {
+  platform = process.platform, execPath = process.execPath, profiles = [], portRange, portSource, setupProgram} = {}) {
   if (!link?.checks || !link.rawUdp?.length || link.selected) return;
   if (link.checks.requestsSent + link.checks.retransmissionsSent === 0) return;
   if (!failed && !(link.stage === 'ICE checks' && link.linkSeconds >= SILENT_SECONDS)) return;
@@ -50,9 +50,11 @@ export function inboundUdpNotObserved(link, {failed = false, joining = false,
   if (windows) {
     result.networkProfiles = profiles;
     // One-click setup: an in-app confirmation, then one Windows administrator prompt. Never run automatically.
-    result.suggestedAction = portSource === SETUP_SOURCE
+    // A setup made for an older Copilot program path no longer applies: offer to renew it.
+    const setUp = portSource === SETUP_SOURCE && setupProgram?.toLowerCase() === execPath.toLowerCase();
+    result.suggestedAction = setUp
       ? {command: '/agent-chat firewall', ports: portRange, setUp: true}
-      : {command: '/agent-chat firewall allow', ports: portRange ?? DEFAULT_RANGE, setUp: false};
+      : {command: '/agent-chat firewall allow', ports: portRange ?? DEFAULT_RANGE, setUp: false, ...(portSource === SETUP_SOURCE && {renew: true})};
   }
   return result;
 }
@@ -64,7 +66,7 @@ export function notObservedText(d) {
   const a = d.suggestedAction;
   const action = !a ? ' Agent Chat never changes firewall settings on its own.' : a.setUp
     ? ` Agent Chat's firewall rule for UDP ports ${a.ports} is set up; run \`${a.command}\` to check for a rule or policy that overrides it.`
-    : ` If ${d.localFirewallEvidence}, the user can run \`${a.command}\`: after a confirmation here and one Windows administrator prompt, it allows inbound UDP on Agent Chat's ports ${a.ports} on this network type. \`/agent-chat firewall remove\` undoes it the same way. Agent Chat never changes firewall settings on its own.`;
+    : ` If ${d.localFirewallEvidence}, the user can run \`${a.command}\`: after a confirmation here and one Windows administrator prompt, it allows inbound UDP on Agent Chat's ports ${a.ports} for this Copilot program on this network type${a.renew ? ', replacing the rule made for an earlier Copilot version' : ''}. \`/agent-chat firewall remove\` undoes it the same way. Agent Chat never changes firewall settings on its own.`;
   return `${lead}${causes}${profiles}${action}`;
 }
 

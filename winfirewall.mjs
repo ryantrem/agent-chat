@@ -5,8 +5,9 @@ import { DEFAULT_RANGE, PORTS_ENV, parsePortRange, setupPath } from './udpports.
 
 // One-click Windows Defender Firewall setup. It runs only from an explicit /agent-chat firewall request,
 // after an in-app confirmation and then Windows' own administrator (UAC) prompt; nothing runs silently.
-// The rule is scoped to Agent Chat's fixed UDP port range rather than copilot.exe, whose path is versioned
-// and changes on every Copilot CLI update, and Agent Chat binds new ICE sockets only inside that range.
+// The rule requires both Agent Chat's fixed UDP port range and the host program that owns the ICE sockets.
+// That program (copilot.exe) has a versioned path, so after a Copilot CLI update the rule is stale: Agent Chat
+// detects it and /agent-chat firewall allow replaces it in place with the same two prompts.
 export const GROUP = 'Agent Chat';
 export const RULE = 'Agent Chat inbound UDP';
 // Created by hand from earlier diagnostics; replaced or removed together with the managed rule.
@@ -64,26 +65,37 @@ export function ruleProfiles(text) {
 }
 
 export const managedRule = state => state.rules.find(r => r.managed && r.name === RULE);
+const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+// The managed rule when it no longer names this host program, e.g. after a Copilot CLI update.
+export function staleRule(state, host = process.execPath) {
+  const rule = managedRule(state);
+  return rule && !samePath(rule.program, host) ? rule : undefined;
+}
 
 // The rule to add: the configured range, on the current network types plus any the managed rule already
 // covers, so moving between a home (Private) and a public network needs at most one more approval.
-export function plan(state, env = process.env) {
+export function plan(state, env = process.env, host = process.execPath) {
   const fromEnv = parsePortRange(env[PORTS_ENV]);
   if (fromEnv?.error) throw Error(fromEnv.error);
   const ports = fromEnv ?? parsePortRange(DEFAULT_RANGE);
   const existing = managedRule(state);
   const profiles = PROFILES.filter(p => state.currentProfiles.includes(p) || ruleProfiles(existing?.profile).includes(p));
-  return {range: ports.label, profiles: profiles.length ? profiles : ['Private'], replaces: state.rules.map(r => r.name)};
+  return {range: ports.label, profiles: profiles.length ? profiles : ['Private'], program: host, replaces: state.rules.map(r => r.name)};
 }
 
-export function addScript({range, profiles}) {
+const psQuote = s => `'${String(s).replace(/'/g, "''")}'`;
+// An absolute local Windows path to an .exe, with nothing PowerShell or the firewall could misread.
+export const validProgram = p => typeof p === 'string' && p.length <= 260 && /^[A-Za-z]:\\[^\0-\x1f"*?<>|`\$]+\.exe$/i.test(p) && !/\\\.\.?(\\|$)/.test(p);
+
+export function addScript({range, profiles, program}) {
   check(/^\d{4,5}-\d{4,5}$/.test(range) && parsePortRange(range)?.range, 'Invalid port range');
   check(profiles.length && profiles.every(p => PROFILES.includes(p)), 'Invalid network profile');
+  check(validProgram(program), 'Invalid host program path');
   return `$ErrorActionPreference = 'Stop'
 try {
   Get-NetFirewallRule -Group '${GROUP}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
   Get-NetFirewallRule -DisplayName '${LEGACY_RULE}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-  New-NetFirewallRule -DisplayName '${RULE}' -Group '${GROUP}' -Description 'Lets Agent Chat peers connect directly. Remove with /agent-chat firewall remove.' -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${range} -Profile ${profiles.join(',')} -EdgeTraversalPolicy Block | Out-Null
+  New-NetFirewallRule -DisplayName '${RULE}' -Group '${GROUP}' -Description 'Lets Agent Chat peers connect directly. Remove with /agent-chat firewall remove.' -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${range} -Program ${psQuote(program)} -Profile ${profiles.join(',')} -EdgeTraversalPolicy Block | Out-Null
   exit 0
 } catch { exit 3 }`;
 }
@@ -112,7 +124,7 @@ async function elevate(script, run) {
   return 'done';
 }
 
-const describe = ({range, profiles}) => `inbound UDP to local ports ${range} on ${profiles.join(' and ')} networks`;
+const describe = ({range, profiles, program}) => `inbound UDP to local ports ${range} on ${profiles.join(' and ')} networks, only for the program ${program}`;
 
 // confirm(message) must show an in-app dialog and resolve true only on explicit approval. UAC alone is not
 // enough: administrators with UAC set to never notify would get no prompt at all.
@@ -120,18 +132,20 @@ export async function allow({confirm, run = powershell, host = process.execPath,
   check(platform === 'win32', 'Firewall setup is only needed on Windows.');
   const state = await readState({run, host});
   check(!state.policyIgnoresLocalRules.length, `Your organization's Group Policy ignores local firewall rules on ${state.policyIgnoresLocalRules.join(' and ')} networks, so Agent Chat cannot add one. Ask your IT administrator.`);
-  const rule = plan(state, env);
-  const replaced = rule.replaces.length ? ` It replaces the existing rule${rule.replaces.length > 1 ? 's' : ''} ${rule.replaces.map(n => `"${n}"`).join(', ')}.` : '';
-  const approved = await confirm(`Allow Agent Chat through Windows Defender Firewall?\n\nThis adds the rule "${RULE}": ${describe(rule)}, ` +
-    `for whichever program uses those ports. Agent Chat uses only these ports for new connections.${replaced} ` +
-    `Windows will then ask for administrator approval. Remove it anytime with /agent-chat firewall remove.`);
+  const rule = plan(state, env, host);
+  check(validProgram(host), 'Agent Chat cannot scope a firewall rule to this host program path.');
+  const stale = staleRule(state, host);
+  const replaced = stale ? ` It replaces the rule for ${stale.program ?? 'any program'}, which no longer matches after a Copilot update.` : rule.replaces.length ? ` It replaces the existing rule${rule.replaces.length > 1 ? 's' : ''} ${rule.replaces.map(n => `"${n}"`).join(', ')}.` : '';
+  const approved = await confirm(`Allow Agent Chat through Windows Defender Firewall?\n\nThis adds the rule "${RULE}": ${describe(rule)} (the Copilot runtime that runs Agent Chat). ` +
+    `Agent Chat uses only these ports for new connections.${replaced} ` +
+    `Windows will then ask for administrator approval. Remove it anytime with /agent-chat firewall remove. After a Copilot update you will be asked to renew it.`);
   if (approved !== true) return {changed: false, outcome: 'declined', ...rule};
   if (await elevate(addScript(rule), run) === 'cancelled') return {changed: false, outcome: 'cancelled at the Windows prompt', ...rule};
   const after = await readState({run, host});
   const added = managedRule(after);
-  check(added?.enabled && added.allow && added.inbound && added.localPort === rule.range, 'The firewall rule could not be verified after setup');
+  check(added?.enabled && added.allow && added.inbound && added.localPort === rule.range && samePath(added.program, host), 'The firewall rule could not be verified after setup');
   mkdirSync(dirname(path), {recursive: true});
-  writeFileSync(path, JSON.stringify({range: rule.range, rule: RULE}) + '\n');
+  writeFileSync(path, JSON.stringify({range: rule.range, rule: RULE, program: host}) + '\n');
   return {changed: true, outcome: 'allowed', ...rule, blocking: after.blocking};
 }
 
@@ -153,6 +167,6 @@ export async function remove({confirm, run = powershell, host = process.execPath
 export async function report({run = powershell, host = process.execPath, platform = process.platform} = {}) {
   if (platform !== 'win32') return {supported: false};
   const state = await readState({run, host});
-  return {supported: true, rule: managedRule(state) ?? null, otherRules: state.rules.filter(r => r.name !== RULE).map(r => r.name),
+  return {supported: true, rule: managedRule(state) ?? null, stale: !!staleRule(state, host), hostExecutable: host, otherRules: state.rules.filter(r => r.name !== RULE).map(r => r.name),
     blocking: state.blocking, currentProfiles: state.currentProfiles, policyIgnoresLocalRules: state.policyIgnoresLocalRules};
 }

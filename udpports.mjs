@@ -18,9 +18,10 @@ export const setupPath = () => join(homedir(), '.peer-chat', 'firewall.json');
 export function configuredPorts(env = process.env, path = setupPath()) {
   const fromEnv = parsePortRange(env[PORTS_ENV]);
   if (fromEnv) return {...fromEnv, source: PORTS_ENV};
-  let saved;
-  try { saved = parsePortRange(JSON.parse(readFileSync(path, 'utf8')).range); } catch {}
-  if (saved?.range) return {...saved, source: SETUP_SOURCE};
+  let saved, program;
+  try { const data = JSON.parse(readFileSync(path, 'utf8')); saved = parsePortRange(data.range); program = data.program; } catch {}
+  // program: the host executable the rule was made for; a Copilot update changes it, making the rule stale.
+  if (saved?.range) return {...saved, source: SETUP_SOURCE, ...(typeof program === 'string' && {program})};
 }
 
 // Returns {range: [min, max], label} when set and valid, {error} when invalid, or undefined when unset.

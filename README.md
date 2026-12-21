@@ -472,9 +472,10 @@ when you ask:
 1. Agent Chat shows a confirmation in the app describing the exact rule:
    **Agent Chat inbound UDP**, allowing inbound UDP to local ports
    `42800-42863` on the current network type (for example Public), plus any
-   network type the rule already covers.
+   network type the rule already covers, **only for the program** that runs
+   Agent Chat (the current `copilot.exe` path). Both conditions must match.
 2. After you approve, Windows shows one administrator (UAC) prompt.
-3. Agent Chat verifies the rule, records the range in
+3. Agent Chat verifies the rule, records the range and program in
    `~/.peer-chat/firewall.json` and uses only those ports for new invitations
    and joins, immediately and without a restart. Existing connections keep
    their ports; retry a failed connection with a fresh invitation.
@@ -485,6 +486,18 @@ own, from a peer message, or when Windows would skip the administrator prompt
 `/agent-chat create` and `/agent-chat join` mention the command once so you
 know it exists before a connection fails.
 
+**After a Copilot update.** The program path is versioned
+(`...\copilot-sdk\cli\<version>\copilot.exe`), so an update makes the rule
+stale: it still names the old path and no longer admits anything. Agent Chat
+compares the recorded program with the running one on every `/agent-chat
+create` and `/agent-chat join` (no firewall read needed) and says the rule was
+made for an earlier Copilot version. `/agent-chat firewall` shows the old and
+current program, and the no-inbound-UDP diagnosis offers the same repair. The
+repair is the same command, `/agent-chat firewall allow`: one confirmation
+(which names the rule it replaces) and one Windows prompt. It deletes the old
+rule and adds the new one in the same elevated step, so no orphaned rules
+remain. Nothing is repaired automatically.
+
 Remove it the same way, with one confirmation and one Windows prompt:
 
 ```text
@@ -493,26 +506,24 @@ Remove it the same way, with one confirmation and one Windows prompt:
 
 That deletes the rule (and any earlier hand-made **Agent Chat temporary
 inbound UDP** rule) and the recorded range, so new connections use random
-ports again. `/agent-chat firewall` alone shows the rule, the network type,
-any Block rule on the Copilot program that overrides allow rules (Windows
-creates one if someone chose to block it when Windows asked), and whether
-Group Policy ignores local rules, in which case setup refuses and you need
-your IT administrator.
+ports again. `/agent-chat firewall` alone shows the rule, its program, whether
+it is stale, the network type, any Block rule on the Copilot program that
+overrides allow rules (Windows creates one if someone chose to block it when
+Windows asked), and whether Group Policy ignores local rules, in which case
+setup refuses and you need your IT administrator.
 
-**Why ports instead of the program.** The program that owns Agent Chat's UDP
-sockets is `copilot.exe`, whose path is versioned
-(`...\copilot-sdk\cli\<version>\copilot.exe`), so a program rule stops
-matching after every Copilot CLI update. Moving the sockets into a helper at a
-stable path would need a copied runtime in a user-writable folder (no safer
-than a port rule against software running as you), a second process and IPC
-for every packet, and a runtime that no longer updates with Copilot. A port
-rule survives updates and needs no extra process. The tradeoff: it admits
-inbound UDP on those 64 ports for any program that binds them. The range sits
-below the Windows dynamic port range (49152 and up), so other programs'
-random ports never land in it. Each link uses one port per local IPv4 address,
-so the range covers many concurrent chats; when it is used up, invitations and
-joins fail with "No free UDP port in Agent Chat's firewall port range ...".
-
+**Tradeoffs.** Scoping to both ports and program means other programs cannot
+use the opening, but the rule needs one repair (two prompts) after each
+Copilot CLI update that changes the path, and until then peers behind strict
+NATs cannot reach this computer. The rule still covers everything running
+inside that `copilot.exe` process (other extensions or MCP servers it hosts)
+on those 64 ports. The range sits below the Windows dynamic port range (49152
+and up), so other programs' random ports never land in it. Each link uses one
+port per local IPv4 address; when the range is used up, invitations and joins
+fail with "No free UDP port in Agent Chat's firewall port range ...". A
+stable-path helper program would avoid repairs, but needs a copied runtime in
+a user-writable folder, a second process and IPC for every packet, and a
+runtime that no longer updates with Copilot.
 **Optional custom port range.** Set `AGENT_CHAT_UDP_PORTS` to a range of 2 to
 1000 ports between 1024 and 65535 (for example `50000-50019`) in the
 environment Copilot starts with, then restart Copilot. It overrides the setup

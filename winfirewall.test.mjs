@@ -12,7 +12,7 @@ import { READ, addScript, allow, elevateCommand, plan, powershellPath, readState
 
 const host = 'C:\\Users\\Pat\\AppData\\Local\\copilot-sdk\\cli\\1.0.126-4\\copilot.exe';
 const rule = (over = {}) => ({name: 'Agent Chat inbound UDP', group: 'Agent Chat', enabled: 'True', direction: 'Inbound', action: 'Allow',
-  profile: 'Public', protocol: 'UDP', localPort: '42800-42863', program: 'Any', ...over});
+  profile: 'Public', protocol: 'UDP', localPort: '42800-42863', program: host, ...over});
 
 // A fake Windows: answers the non-elevated read from `firewall` and applies elevated scripts to it.
 function fakeWindows({categories = ['Public'], rules = [], blocking = [], policy = [], uac = 'approve'} = {}) {
@@ -30,8 +30,8 @@ function fakeWindows({categories = ['Public'], rules = [], blocking = [], policy
     if (uac === 'decline') return {code: 1223, stdout: ''};
     if (uac === 'fail') return {code: 3, stdout: ''};
     firewall.rules = [];
-    const added = /-LocalPort (\S+) -Profile (\S+)/.exec(script);
-    if (added) firewall.rules.push(rule({localPort: added[1], profile: added[2].split(',').join(', ')}));
+    const added = /-LocalPort (\S+) -Program '((?:[^']|'')+)' -Profile (\S+)/.exec(script);
+    if (added) firewall.rules.push(rule({localPort: added[1], program: added[2].replace(/''/g, "'"), profile: added[3].split(',').join(', ')}));
     return {code: 0, stdout: ''};
   };
   return {run, calls, firewall};
@@ -51,15 +51,14 @@ test('allow asks in the app first, then elevates once, verifies the rule and rec
     assert.equal(result.outcome, 'allowed');
     assert.deepEqual([result.range, result.profiles], ['42800-42863', ['Public']]);
     assert.equal(messages.length, 1);
-    assert.match(messages[0], /inbound UDP to local ports 42800-42863 on Public networks, for whichever program uses those ports/);
+    assert.ok(messages[0].includes(`inbound UDP to local ports 42800-42863 on Public networks, only for the program ${host} (the Copilot runtime that runs Agent Chat)`), messages[0]);
     assert.match(messages[0], /replaces the existing rule "Agent Chat temporary inbound UDP"/);
     assert.match(messages[0], /Windows will then ask for administrator approval\. Remove it anytime with \/agent-chat firewall remove/);
     const elevated = win.calls.filter(c => c.elevated);
     assert.equal(elevated.length, 1, 'exactly one administrator prompt');
-    assert.match(elevated[0].elevated, /New-NetFirewallRule -DisplayName 'Agent Chat inbound UDP' -Group 'Agent Chat' .*-Direction Inbound -Action Allow -Protocol UDP -LocalPort 42800-42863 -Profile Public -EdgeTraversalPolicy Block/);
-    assert.doesNotMatch(elevated[0].elevated, /-Program/);
+    assert.match(elevated[0].elevated, /New-NetFirewallRule -DisplayName 'Agent Chat inbound UDP' -Group 'Agent Chat' .*-Direction Inbound -Action Allow -Protocol UDP -LocalPort 42800-42863 -Program 'C:\\Users\\Pat\\AppData\\Local\\copilot-sdk\\cli\\1\.0\.126-4\\copilot\.exe' -Profile Public -EdgeTraversalPolicy Block/);
     assert.equal(win.calls[0].read, host);
-    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {range: '42800-42863', rule: 'Agent Chat inbound UDP'});
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {range: '42800-42863', rule: 'Agent Chat inbound UDP', program: host});
   } finally { await rm(dir, {recursive: true, force: true}); }
 });
 
@@ -91,13 +90,16 @@ test('nothing changes without both approvals, and policy that ignores local rule
 
 test('the rule keeps network types it already covers, uses AGENT_CHAT_UDP_PORTS when set and rejects unsafe input', () => {
   const state = {rules: [{name: 'Agent Chat inbound UDP', managed: true, profile: 'Private'}], currentProfiles: ['Public'], blocking: [], policyIgnoresLocalRules: []};
-  assert.deepEqual(plan(state, {}), {range: '42800-42863', profiles: ['Private', 'Public'], replaces: ['Agent Chat inbound UDP']});
+  assert.deepEqual(plan(state, {}, host), {range: '42800-42863', profiles: ['Private', 'Public'], program: host, replaces: ['Agent Chat inbound UDP']});
   assert.equal(plan({...state, rules: []}, {AGENT_CHAT_UDP_PORTS: '50000-50019'}).range, '50000-50019');
   assert.deepEqual(plan({...state, rules: [], currentProfiles: []}, {}).profiles, ['Private']);
   assert.throws(() => plan(state, {AGENT_CHAT_UDP_PORTS: '80'}), /must be a range/);
   assert.deepEqual(ruleProfiles('Any'), ['Domain', 'Private', 'Public']);
-  assert.throws(() => addScript({range: '42800-42863; Remove-Item x', profiles: ['Public']}), /Invalid port range/);
-  assert.throws(() => addScript({range: '42800-42863', profiles: ['Public; x']}), /Invalid network profile/);
+  assert.throws(() => addScript({range: '42800-42863; Remove-Item x', profiles: ['Public'], program: host}), /Invalid port range/);
+  assert.throws(() => addScript({range: '42800-42863', profiles: ['Public; x'], program: host}), /Invalid network profile/);
+  for (const bad of ['copilot.exe', 'C:\\x\\$(evil).exe', 'C:\\x\\a`b.exe', 'C:\\x\\..\\y.exe', '\\\\server\\share\\copilot.exe', 'C:\\x\\copilot.dll'])
+    assert.throws(() => addScript({range: '42800-42863', profiles: ['Public'], program: bad}), /Invalid host program path/, bad);
+  assert.match(addScript({range: '42800-42863', profiles: ['Public'], program: "C:\\Users\\Pat O'Neil\\copilot.exe"}), /-Program 'C:\\Users\\Pat O''Neil\\copilot\.exe'/);
 });
 
 test('remove is the same one approval plus one administrator prompt, and forgets the range', async () => {
@@ -130,12 +132,31 @@ test('Block rules on the host program are reported because they override any all
   assert.deepEqual(await report({platform: 'linux'}), {supported: false});
 });
 
+test('after a Copilot update the rule is stale, and allow replaces it in place with the same two prompts', async () => {
+  const {dir, path} = await setupDir();
+  try {
+    const old = 'C:\\Users\\Pat\\AppData\\Local\\copilot-sdk\\cli\\1.0.125\\copilot.exe';
+    const win = fakeWindows({rules: [rule({program: old})]});
+    const before = await report({run: win.run, host, platform: 'win32'});
+    assert.equal(before.stale, true);
+    assert.equal(before.hostExecutable, host);
+    const messages = [];
+    const result = await allow({confirm: async m => { messages.push(m); return true; }, run: win.run, host, env: {}, path, platform: 'win32'});
+    assert.equal(result.outcome, 'allowed');
+    assert.ok(messages[0].includes(`It replaces the rule for ${old}, which no longer matches after a Copilot update.`), messages[0]);
+    assert.equal(win.calls.filter(c => c.elevated).length, 1);
+    assert.match(win.calls.find(c => c.elevated).elevated, /Get-NetFirewallRule -Group 'Agent Chat'.*\| Remove-NetFirewallRule[\s\S]*New-NetFirewallRule/);
+    assert.equal(win.firewall.rules.length, 1, 'no orphaned rule');
+    assert.equal(win.firewall.rules[0].program, host);
+    assert.equal((await report({run: win.run, host, platform: 'win32'})).stale, false);
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
 const parsePowerShell = script => new Promise((resolve, reject) => execFile(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command',
   '$e = $null; [void][System.Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(), [ref]$null, [ref]$e); $e.Count'],
 (error, stdout) => error ? reject(error) : resolve(Number(stdout.trim()))).stdin.end(script));
 
 test('the generated PowerShell parses, and the real read works without elevation', {skip: process.platform !== 'win32'}, async () => {
-  for (const script of [READ, addScript({range: '42800-42863', profiles: ['Private', 'Public']}), removeScript(), elevateCommand(removeScript())])
+  for (const script of [READ, addScript({range: '42800-42863', profiles: ['Private', 'Public'], program: "C:\\Users\\Pat O'Neil\\copilot.exe"}), removeScript(), elevateCommand(removeScript())])
     assert.equal(await parsePowerShell(script), 0, script.slice(0, 80));
   const state = await readState();
   assert.ok(Array.isArray(state.rules) && Array.isArray(state.blocking) && Array.isArray(state.currentProfiles));

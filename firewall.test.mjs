@@ -28,10 +28,14 @@ test('silence is reported neutrally, never blaming the local firewall, and offer
   assert.doesNotMatch(text, /likely cause/i);
   assert.equal(ruleBlock(d), '\n```text\n/agent-chat firewall allow\n```');
   // Once set up, it points to the status check instead of offering the same change again.
-  const setUp = inboundUdpNotObserved(link(), {...win, failed: true, portRange: '42800-42863', portSource: 'firewall setup'});
+  const setUp = inboundUdpNotObserved(link(), {...win, failed: true, portRange: '42800-42863', portSource: 'firewall setup', setupProgram: exe.toUpperCase()});
   assert.deepEqual(setUp.suggestedAction, {command: '/agent-chat firewall', ports: '42800-42863', setUp: true});
   assert.match(notObservedText(setUp), /firewall rule for UDP ports 42800-42863 is set up; run `\/agent-chat firewall` to check/);
   assert.equal(ruleBlock(setUp), '');
+  // Made for an older Copilot path: offer to renew it instead.
+  const stale = inboundUdpNotObserved(link(), {...win, failed: true, portRange: '42800-42863', portSource: 'firewall setup', setupProgram: 'C:\\old\\copilot.exe'});
+  assert.deepEqual(stale.suggestedAction, {command: '/agent-chat firewall allow', ports: '42800-42863', setUp: false, renew: true});
+  assert.match(notObservedText(stale), /for this Copilot program on this network type, replacing the rule made for an earlier Copilot version/);
 
   // A same-subnet peer is no proof our candidates reached it, so the wording stays neutral.
   const sameLan = link({pairDetail: ['host:192.168.88.8:5000->host:192.168.88.17:6000 3 tx1+0 rx0 rsp0']});

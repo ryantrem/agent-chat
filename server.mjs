@@ -105,7 +105,7 @@ function summarizeChecks(report, failed = false) {
     if (!c) continue;
     const ports = configuredPorts();
     const silent = inboundUdpNotObserved(link, {failed, joining: report.since?.startsWith('join'), profiles: networkProfiles,
-      portRange: ports?.label, portSource: ports?.source});
+      portRange: ports?.label, portSource: ports?.source, setupProgram: ports?.program});
     if (silent) report.inboundUdpNotObserved ??= {...silent, diagnosis: notObservedText(silent)};
     link.checkSummary = `ICE sent/received: requests ${c.requestsSent}/${c.requestsReceived} (+${c.retransmissionsSent} sent retries), responses ${c.responsesSent}/${c.responsesReceived}; rechecks ${link.rechecks}; pairs succeeded/nominated ${c.succeeded}/${c.nominated}.` +
       (link.rawUdp?.length ? ` Raw UDP received ${link.rawUdp.reduce((n, s) => n + s.rawRx, 0)} (${link.rawUdp.reduce((n, s) => n + s.rawRxUnknownSource, 0)} from unknown sources) on ${link.rawUdp.length} sockets.` : '');
@@ -130,13 +130,17 @@ async function firewall({action = 'status'}) {
 }
 // On Windows public networks, mention the one-click setup before a connection fails; never run it.
 function firewallHint() {
-  if (process.platform !== 'win32' || configuredPorts()?.source === SETUP_SOURCE || !networkProfiles.some(p => p.category === 'Public')) return '';
+  if (process.platform !== 'win32') return '';
+  const ports = configuredPorts();
+  if (ports?.source === SETUP_SOURCE) return ports.program?.toLowerCase() === process.execPath.toLowerCase() ? ''
+    : " Agent Chat's Windows firewall rule was made for an earlier Copilot version and no longer applies. Run `/agent-chat firewall allow` to renew it (one confirmation and one Windows prompt).";
+  if (!networkProfiles.some(p => p.category === 'Public')) return '';
   return ' This Windows network is Public, which may block peers from reaching Agent Chat. If a connection fails, `/agent-chat firewall allow` can allow it after your approval.';
 }
 function firewallStep(result) {
   if (result.supported === false) return 'Firewall setup is only needed on Windows.';
   if (result.action === 'allow') return result.changed
-    ? `Agent Chat's firewall rule allows inbound UDP ports ${result.range} on ${result.profiles.join(' and ')} networks. New invitations and joins use these ports; retry a failed connection with a fresh invitation.${result.blocking?.length ? ` Warning: Windows Block rule(s) for this program still override it: ${result.blocking.join(', ')}. Remove them in Windows Defender Firewall > Inbound Rules.` : ''} Undo with \`/agent-chat firewall remove\`.`
+    ? `Agent Chat's firewall rule allows inbound UDP ports ${result.range} on ${result.profiles.join(' and ')} networks for ${result.program} only. New invitations and joins use these ports; retry a failed connection with a fresh invitation.${result.blocking?.length ? ` Warning: Windows Block rule(s) for this program still override it: ${result.blocking.join(', ')}. Remove them in Windows Defender Firewall > Inbound Rules.` : ''} Undo with \`/agent-chat firewall remove\`.`
     : `Firewall settings were not changed (${result.outcome}).`;
   if (result.action === 'remove') return result.changed
     ? 'Removed Agent Chat\'s firewall rule. New connections use random ports again.'
@@ -144,9 +148,10 @@ function firewallStep(result) {
   const notes = [];
   if (result.policyIgnoresLocalRules?.length) notes.push(`Group Policy ignores local firewall rules on ${result.policyIgnoresLocalRules.join(' and ')} networks; ask your IT administrator.`);
   if (result.blocking?.length) notes.push(`Block rule(s) for this program override allow rules: ${result.blocking.join(', ')}. Remove them in Windows Defender Firewall > Inbound Rules.`);
-  if (result.rule && result.udpPorts?.range !== result.rule.localPort) notes.push('Agent Chat\'s rule does not match the ports in use; run `/agent-chat firewall allow` again.');
+  if (result.stale) notes.push(`Agent Chat's rule is for ${result.rule.program ?? 'any program'}, not the current Copilot program ${result.hostExecutable} (Copilot was updated). Run \`/agent-chat firewall allow\` to replace it.`);
+  else if (result.rule && result.udpPorts?.range !== result.rule.localPort) notes.push('Agent Chat\'s rule does not match the ports in use; run `/agent-chat firewall allow` again.');
   if (!result.rule) notes.push('No Agent Chat firewall rule. If peers cannot connect, run `/agent-chat firewall allow`.');
-  else notes.push(`Agent Chat's rule allows inbound UDP ports ${result.rule.localPort} on ${result.rule.profile} networks. Remove it with \`/agent-chat firewall remove\`.`);
+  else notes.push(`Agent Chat's rule allows inbound UDP ports ${result.rule.localPort} on ${result.rule.profile} networks for ${result.rule.program ?? 'any program'}. Remove it with \`/agent-chat firewall remove\`.`);
   return notes.join(' ');
 }
 function fileAnnouncement(file) {

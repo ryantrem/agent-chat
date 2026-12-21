@@ -219,7 +219,9 @@ join. If `peer_status` returns `previousRoomLost`, mention it and its rejoin
   your own initiative. Each shows an in-app confirmation, then one Windows
   administrator prompt; never answer or bypass them, and never retry a decline.
   Report the outcome and `nextStep` only. On success it allows inbound UDP on
-  Agent Chat's ports (`range`) for new invitations and joins.
+  Agent Chat's ports (`range`) for the current Copilot program only. After a
+  Copilot update the rule is stale; if `nextStep` or status says so, suggest
+  `/agent-chat firewall allow` to replace it, without running it.
 
 - `/agent-chat leave` - check `peer_status`. If there are unread events or
   unsaved files, warn that leave discards them and ask for confirmation first.
