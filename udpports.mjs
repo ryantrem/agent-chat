@@ -1,7 +1,27 @@
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
 // Optional fixed UDP port range for ICE host sockets, e.g. AGENT_CHAT_UDP_PORTS=50000-50019, so a
 // firewall rule can allow ports instead of the host program's versioned path. Unset keeps random ports.
 export const PORTS_ENV = 'AGENT_CHAT_UDP_PORTS';
 const MAX_SIZE = 1000;
+// The range `/agent-chat firewall allow` opens on Windows when AGENT_CHAT_UDP_PORTS is unset: below the
+// Windows dynamic range (49152+), so other programs' random ports never land in it.
+export const DEFAULT_RANGE = '42800-42863';
+export const SETUP_SOURCE = 'firewall setup';
+export const setupPath = () => join(homedir(), '.peer-chat', 'firewall.json');
+
+// The range for new ICE sockets: AGENT_CHAT_UDP_PORTS wins, then the range recorded by the Windows
+// firewall setup, otherwise undefined (random ports). Read on every new link so setup or removal
+// applies without a restart, in every Agent Chat process for this user.
+export function configuredPorts(env = process.env, path = setupPath()) {
+  const fromEnv = parsePortRange(env[PORTS_ENV]);
+  if (fromEnv) return {...fromEnv, source: PORTS_ENV};
+  let saved;
+  try { saved = parsePortRange(JSON.parse(readFileSync(path, 'utf8')).range); } catch {}
+  if (saved?.range) return {...saved, source: SETUP_SOURCE};
+}
 
 // Returns {range: [min, max], label} when set and valid, {error} when invalid, or undefined when unset.
 export function parsePortRange(value) {

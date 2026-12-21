@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { inboundUdpNotObserved, notObservedText } from './firewall.mjs';
-import { parsePortRange } from './udpports.mjs';
+import { writeFile } from 'node:fs/promises';
+import { configuredPorts, parsePortRange } from './udpports.mjs';
 
 test('the port range is optional and validated', () => {
   assert.equal(parsePortRange(undefined), undefined);
@@ -19,18 +19,18 @@ test('the port range is optional and validated', () => {
     assert.match(parsePortRange(bad).error, /AGENT_CHAT_UDP_PORTS must be/, bad);
 });
 
-test('with a range, the temporary rule is port based instead of program based', () => {
-  const link = {stage: 'ICE checks', linkSeconds: 40, selected: null, checks: {requestsSent: 4, retransmissionsSent: 8}, rawUdp: [{rawRx: 0}]};
-  const d = inboundUdpNotObserved(link, {failed: true, platform: 'win32', execPath: 'C:\\x\\copilot.exe',
-    profiles: [{interface: 'Wi-Fi', category: 'Public'}], portRange: '50000-50019'});
-  assert.equal(d.suggestedRule.add, `New-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 50000-50019 -Profile Public`);
-  assert.equal(d.suggestedRule.remove, `Remove-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP'`);
-  assert.match(notObservedText(d), /configured UDP ports 50000-50019/);
-  const program = inboundUdpNotObserved(link, {failed: true, platform: 'win32', execPath: 'C:\\x\\copilot.exe'});
-  assert.match(program.suggestedRule.add, /-Program 'C:\\x\\copilot\.exe'/);
-  assert.match(notObservedText(program), /setting AGENT_CHAT_UDP_PORTS allows a port-based rule/);
+test('AGENT_CHAT_UDP_PORTS wins over the firewall setup range, which applies without a restart', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-setup-')));
+  const path = join(dir, 'firewall.json');
+  try {
+    assert.equal(configuredPorts({}, path), undefined);
+    await writeFile(path, JSON.stringify({range: '42800-42863'}));
+    assert.deepEqual(configuredPorts({}, path), {range: [42800, 42863], label: '42800-42863', source: 'firewall setup'});
+    assert.equal(configuredPorts({AGENT_CHAT_UDP_PORTS: '50000-50019'}, path).source, 'AGENT_CHAT_UDP_PORTS');
+    await writeFile(path, '{"range":"80"}');
+    assert.equal(configuredPorts({}, path), undefined, 'an invalid saved range falls back to random ports');
+  } finally { await rm(dir, {recursive: true, force: true}); }
 });
-
 async function peer(env) {
   const client = new Client({name: 'udp ports test', version: '1'});
   const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
@@ -57,7 +57,7 @@ test('ICE sockets bind inside the range, peers still connect, and exhaustion fai
     peers.push(host, guest, plain);
     await host.call('create', {name: 'Host'});
     const status = await host.call('status', {includeInvitations: true});
-    assert.deepEqual(status.udpPorts, {range: hostRange});
+    assert.deepEqual(status.udpPorts, {range: hostRange, source: 'AGENT_CHAT_UDP_PORTS'});
     assert.match(status.statusMarkdown, new RegExp(`\\*\\*UDP ports:\\*\\* ${hostRange}`));
     await plain.call('create', {name: 'Plain'});
     assert.equal((await plain.call('status')).udpPorts, undefined, 'unset keeps default behavior');

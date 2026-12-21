@@ -7,7 +7,7 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 import { mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
-import { PORTS_ENV, parsePortRange, serialize } from './udpports.mjs';
+import { PORTS_ENV, configuredPorts, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
 
 const root = join(homedir(), '.peer-chat');
@@ -205,7 +205,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
   const reserved = new Set();
   const tag = value => hash(key(value));
   const links = new Set(), inbox = [];
-  const udpPorts = parsePortRange(process.env[PORTS_ENV]), gatherInRange = serialize();
+  const gatherInRange = serialize();
   const files = transfers({root, send, event, notify, confirmFile, filename, sessionRoot});
   const find = who => [...links].find(l => l.peer === who);
   const live = () => [...links].filter(l => l.open && l.member);
@@ -336,6 +336,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
   }
   function connect(peer, offer, peerName) {
     check([...links].filter(l => l.peer).length < 7 && (!peer || (id(peer) && peer !== me && !find(peer))), 'Duplicate peer or room full');
+    const udpPorts = configuredPorts();
     check(!udpPorts?.error, udpPorts?.error);
     const pc = new RTCPeerConnection({
       iceServers: process.env.PEER_CHAT_LAN_ONLY === '1' ? [] : [{urls: 'stun:stun.l.google.com:19302'}],
@@ -380,7 +381,9 @@ export function createChat(notify, confirmFile, sessionRoot) {
       close(l, 'Direct negotiation failed');
       // werift gathers no candidates, without an error, when every port in the range is taken.
       if (udpPorts?.range && /No direct candidates|port not found|EADDRINUSE/i.test(e?.message ?? ''))
-        throw Error(`No free UDP port in ${PORTS_ENV}=${udpPorts.label}. Leave other chats, or widen the range, then retry.`);
+        throw Error(udpPorts.source === PORTS_ENV
+          ? `No free UDP port in ${PORTS_ENV}=${udpPorts.label}. Leave other chats, or widen the range, then retry.`
+          : `No free UDP port in Agent Chat's firewall port range ${udpPorts.label}. Leave other chats, then retry.`);
       throw Error('Direct negotiation failed; check /agent-chat status');
     });
     return l;
@@ -658,6 +661,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       close(l);
     } else signal(l, m);
   }
+  const portStatus = p => p ? {udpPorts: p.error ? {error: p.error} : {range: p.label, source: p.source}} : {};
   const status = ({includeInvitations = false} = {}) => ({
     connection: admission && progress(admission), lastFailure,
     room: room ?? null, me, name, member, admitting: admission?.guestName,
@@ -674,7 +678,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     }),
     files: files.list(), unread: inbox.length + files.waiting(),
     upnp: upnpStatus(),
-    ...(udpPorts && {udpPorts: udpPorts.error ? {error: udpPorts.error} : {range: udpPorts.label}})
+    ...portStatus(configuredPorts())
   });
   function targets(to) {
     const open = live();

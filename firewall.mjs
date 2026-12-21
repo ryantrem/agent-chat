@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
+import { DEFAULT_RANGE, SETUP_SOURCE } from './udpports.mjs';
 import { join } from 'node:path';
 
-// Diagnosis only: Agent Chat never changes firewall settings. The cause is inferred, never observed.
+// Diagnosis only; the cause is inferred, never observed. Changes happen only through winfirewall.mjs on request.
 export const SILENT_SECONDS = 15;
-export const RULE_NAME = 'Agent Chat temporary inbound UDP';
 
 // Reads Windows network profiles without elevation. Resolves [] when unavailable.
 export function readNetworkProfiles(platform = process.platform) {
@@ -23,15 +23,12 @@ export function readNetworkProfiles(platform = process.platform) {
   });
 }
 
-const psQuote = s => `'${String(s).replace(/'/g, "''")}'`;
-const PROFILE = {Public: 'Public', Private: 'Private', DomainAuthenticated: 'Domain'};
-
 // Returns a neutral report when local ICE checks were sent but not one datagram reached any ICE
 // socket, after a failure or once checking has run for SILENT_SECONDS without a selected pair.
 // It never names the local firewall as the likely cause: that needs proof that the peer received
 // our candidates and sent checks to us, and the peer can only report over an already open channel.
 export function inboundUdpNotObserved(link, {failed = false, joining = false,
-  platform = process.platform, execPath = process.execPath, profiles = [], portRange} = {}) {
+  platform = process.platform, execPath = process.execPath, profiles = [], portRange, portSource} = {}) {
   if (!link?.checks || !link.rawUdp?.length || link.selected) return;
   if (link.checks.requestsSent + link.checks.retransmissionsSent === 0) return;
   if (!failed && !(link.stage === 'ICE checks' && link.linkSeconds >= SILENT_SECONDS)) return;
@@ -52,17 +49,10 @@ export function inboundUdpNotObserved(link, {failed = false, joining = false,
   };
   if (windows) {
     result.networkProfiles = profiles;
-    const current = [...new Set(profiles.map(p => PROFILE[p.category]).filter(Boolean))];
-    // Suggested only. The user runs and removes it in an elevated PowerShell; Agent Chat never does.
-    // With AGENT_CHAT_UDP_PORTS set, a port rule survives Copilot updates; otherwise scope to the program.
-    result.suggestedRule = portRange ? {
-      ports: portRange,
-      add: `New-NetFirewallRule -DisplayName '${RULE_NAME}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${portRange} -Profile ${current.join(',') || 'Private'}`,
-      remove: `Remove-NetFirewallRule -DisplayName '${RULE_NAME}'`
-    } : {
-      add: `New-NetFirewallRule -DisplayName '${RULE_NAME}' -Direction Inbound -Action Allow -Protocol UDP -Program ${psQuote(execPath)} -Profile ${current.join(',') || 'Private'}`,
-      remove: `Remove-NetFirewallRule -DisplayName '${RULE_NAME}'`
-    };
+    // One-click setup: an in-app confirmation, then one Windows administrator prompt. Never run automatically.
+    result.suggestedAction = portSource === SETUP_SOURCE
+      ? {command: '/agent-chat firewall', ports: portRange, setUp: true}
+      : {command: '/agent-chat firewall allow', ports: portRange ?? DEFAULT_RANGE, setUp: false};
   }
   return result;
 }
@@ -71,14 +61,13 @@ export function notObservedText(d) {
   const profiles = d.networkProfiles?.length ? ` Network profile: ${d.networkProfiles.map(p => `${p.interface} ${p.category}`).join(', ')}.` : '';
   const lead = 'No inbound UDP observed on any ICE socket, although local checks were sent. The cause is inferred, not observed.';
   const causes = ` Possible causes: ${d.possibleCauses.join('; or ')}. Host program: ${d.hostExecutable}.`;
-  const rule = d.suggestedRule
-    ? ` Only if ${d.localFirewallEvidence}, the user may test the temporary rule below and remove it afterwards.` : '';
-  const versioned = !d.suggestedRule ? '' : d.suggestedRule.ports
-    ? ` The rule allows Agent Chat's configured UDP ports ${d.suggestedRule.ports} for any program on this computer.`
-    : ' The program path is versioned and changes when Copilot updates; setting AGENT_CHAT_UDP_PORTS allows a port-based rule instead.';
-  return `${lead}${causes}${profiles}${rule}${versioned} Agent Chat never changes firewall settings.`;
+  const a = d.suggestedAction;
+  const action = !a ? ' Agent Chat never changes firewall settings on its own.' : a.setUp
+    ? ` Agent Chat's firewall rule for UDP ports ${a.ports} is set up; run \`${a.command}\` to check for a rule or policy that overrides it.`
+    : ` If ${d.localFirewallEvidence}, the user can run \`${a.command}\`: after a confirmation here and one Windows administrator prompt, it allows inbound UDP on Agent Chat's ports ${a.ports} on this network type. \`/agent-chat firewall remove\` undoes it the same way. Agent Chat never changes firewall settings on its own.`;
+  return `${lead}${causes}${profiles}${action}`;
 }
 
 export function ruleBlock(d) {
-  return d.suggestedRule ? `\n\`\`\`powershell\n${d.suggestedRule.add}\n# Remove it when done:\n${d.suggestedRule.remove}\n\`\`\`` : '';
+  return d.suggestedAction && !d.suggestedAction.setUp ? `\n\`\`\`text\n${d.suggestedAction.command}\n\`\`\`` : '';
 }

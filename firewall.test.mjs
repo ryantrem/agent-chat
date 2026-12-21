@@ -14,28 +14,31 @@ const link = (over = {}) => ({stage: 'ICE checks', linkSeconds: 40, selected: nu
   checks: {requestsSent: 8, retransmissionsSent: 24}, rawUdp: [{rawRx: 0}, {rawRx: 0}], ...over});
 const win = {platform: 'win32', execPath: exe, profiles: [{interface: 'Wi-Fi', category: 'Public'}]};
 
-test('silence is reported neutrally, never blaming the local firewall, with a conditional, temporary and narrow rule', () => {
+test('silence is reported neutrally, never blaming the local firewall, and offers the one-click setup on Windows', () => {
   const d = inboundUdpNotObserved(link(), {...win, failed: true});
   assert.equal(d.inboundUdpNotObserved, true);
   assert.equal(d.inferred, true);
   assert.equal('localFirewallLikely' in d, false);
   assert.match(d.localFirewallEvidence, /peer's \/agent-chat status shows ICE requests sent and raw UDP received/);
   assert.equal(d.hostExecutable, exe);
-  assert.equal(d.suggestedRule.add, `New-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP' -Direction Inbound -Action Allow -Protocol UDP -Program 'C:\\Users\\Pat O''Neil\\AppData\\Local\\Programs\\GitHub Copilot\\app-1.2.3\\copilot.exe' -Profile Public`);
-  assert.equal(d.suggestedRule.remove, `Remove-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP'`);
+  assert.deepEqual(d.suggestedAction, {command: '/agent-chat firewall allow', ports: '42800-42863', setUp: false});
   const text = notObservedText(d);
   assert.match(text, /^No inbound UDP observed on any ICE socket, .*The cause is inferred, not observed\. Possible causes: a local firewall \(Windows Defender Firewall\).*; or the peer's packets not reaching this machine/);
-  assert.match(text, /Only if the peer's \/agent-chat status shows ICE requests sent/);
+  assert.match(text, /If the peer's \/agent-chat status shows ICE requests sent.*can run `\/agent-chat firewall allow`: after a confirmation here and one Windows administrator prompt.*`\/agent-chat firewall remove` undoes it/);
   assert.doesNotMatch(text, /likely cause/i);
-  assert.match(ruleBlock(d), /New-NetFirewallRule[\s\S]*# Remove it when done:\nRemove-NetFirewallRule/);
+  assert.equal(ruleBlock(d), '\n```text\n/agent-chat firewall allow\n```');
+  // Once set up, it points to the status check instead of offering the same change again.
+  const setUp = inboundUdpNotObserved(link(), {...win, failed: true, portRange: '42800-42863', portSource: 'firewall setup'});
+  assert.deepEqual(setUp.suggestedAction, {command: '/agent-chat firewall', ports: '42800-42863', setUp: true});
+  assert.match(notObservedText(setUp), /firewall rule for UDP ports 42800-42863 is set up; run `\/agent-chat firewall` to check/);
+  assert.equal(ruleBlock(setUp), '');
 
   // A same-subnet peer is no proof our candidates reached it, so the wording stays neutral.
   const sameLan = link({pairDetail: ['host:192.168.88.8:5000->host:192.168.88.17:6000 3 tx1+0 rx0 rsp0']});
   assert.doesNotMatch(notObservedText(inboundUdpNotObserved(sameLan, {...win, failed: true})), /likely cause/i);
   assert.match(notObservedText(inboundUdpNotObserved(link(), {...win, failed: true, joining: true})), /inviter never ran the accept command/);
   const mac = inboundUdpNotObserved(link(), {platform: 'darwin', execPath: '/Applications/Copilot', failed: true});
-  assert.equal(mac.suggestedRule, undefined);
-  assert.equal(inboundUdpNotObserved(link(), {...win, profiles: [], failed: true}).suggestedRule.add.endsWith('-Profile Private'), true);
+  assert.equal(mac.suggestedAction, undefined);
 });
 
 test('no report when any UDP arrived, nothing was sent, a pair was selected or checking is still young', () => {
@@ -76,12 +79,12 @@ test('a join whose checks get no inbound UDP at all reports no inbound UDP obser
     const silent = notice.failure.inboundUdpNotObserved;
     assert.equal(silent?.hostExecutable, process.execPath, JSON.stringify(notice.failure?.links?.[0]?.rawUdp));
     assert.match(notice.announcement, /\n💬 No inbound UDP observed on any ICE socket.*the inviter never ran the accept command/);
-    if (process.platform === 'win32') assert.match(notice.announcement, /```powershell\nNew-NetFirewallRule .*-Program '/);
+    if (process.platform === 'win32') assert.match(notice.announcement, /```text\n\/agent-chat firewall allow\n```/);
     const status = await call(guest, 'status', {includeInvitations: true});
     assert.equal(status.member, false);
     assert.equal(status.lastFailure.inboundUdpNotObserved.inferred, true);
     assert.match(status.statusMarkdown, /\*\*Inbound UDP:\*\* No inbound UDP observed/);
-    assert.match(status.nextStep, /^No inbound UDP observed.*never run it\.$/);
+    assert.match(status.nextStep, /^No inbound UDP observed.*run it only if the local user asks\.$/);
   } finally {
     await guest.close().catch(() => {});
     await rm(home, {recursive: true, force: true}).catch(() => {});
