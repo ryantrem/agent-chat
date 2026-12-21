@@ -61,6 +61,11 @@ test('a ports-only rule stays valid across Copilot updates; a program-scoped rul
   // The same ports-only rule matches whatever copilot.exe version runs Agent Chat.
   for (const h of [host, 'C:\\Users\\Pat\\AppData\\Local\\copilot-sdk\\cli\\1.0.130-2\\copilot.exe'])
     assert.equal(assessWindows(state({rules: [ours()]}), {host: h}).status, 'verified');
+  // Any port list covering the range matches; one that misses a port does not.
+  for (const localPort of ['42000-43000', '42800-42831,42832-42863', '42863,42800-42862', 'Any'])
+    assert.equal(assessWindows(state({rules: [ours({localPort})]}), {host}).status, 'verified', localPort);
+  for (const localPort of ['42800-42862', '42801-42900', '42800-42830,42832-42863', '50000-50019'])
+    assert.equal(assessWindows(state({rules: [ours({localPort})]}), {host}).status, 'mismatch', localPort);
   // A matching rule scoped to the current program still counts, but the check offers the ports-only replacement.
   const scoped = assessWindows(state({rules: [ours({program: host.toUpperCase()})]}), {host});
   assert.equal(scoped.status, 'verified-program');

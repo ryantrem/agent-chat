@@ -83,6 +83,26 @@ const REMOVE = {powershell: `Remove-NetFirewallRule -DisplayName ${psQuote(RULE)
 
 const coversAll = (r, profiles) => profiles.every(p => ruleProfiles(r.profile).includes(p));
 const anyPort = p => !p || /^Any$/i.test(p);
+// Whether a Windows LocalPort list (e.g. "42000-43000", "42800-42831,42832-42863" or "Any") covers every port in range.
+export function portsCover(spec, range) {
+  if (anyPort(spec)) return true;
+  const [lo, hi] = range.split('-').map(Number);
+  const parts = String(spec).split(',').map(s => s.trim());
+  const spans = [];
+  for (const part of parts) {
+    const m = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(part);
+    if (!m) continue;
+    spans.push([Number(m[1]), Number(m[2] ?? m[1])]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  let next = lo;
+  for (const [a, b] of spans) {
+    if (a > next) break;
+    if (b >= next) next = b + 1;
+    if (next > hi) return true;
+  }
+  return next > hi;
+}
 
 // Decides from a read-only state whether a rule is likely needed and which literal commands to show.
 export function assessWindows(state, {host = socketOwner(), range = DEFAULT_RANGE} = {}) {
@@ -97,7 +117,7 @@ export function assessWindows(state, {host = socketOwner(), range = DEFAULT_RANG
   const ignoring = guarded.filter(p => state.profiles.find(x => x.name === p)?.allowLocalRules === false);
   if (ignoring.length) return {...base, status: 'policy', policyIgnoresLocalRules: ignoring};
   if (!guarded.length) return {...base, status: 'off'};
-  const fits = r => r?.enabled && r.inbound && r.allow && r.protocol === 'UDP' && r.localPort === range && coversAll(r, guarded);
+  const fits = r => r?.enabled && r.inbound && r.allow && r.protocol === 'UDP' && portsCover(r.localPort, range) && coversAll(r, guarded);
   const profiles = PROFILES.filter(p => guarded.includes(p) || (ours && ruleProfiles(ours.profile).includes(p)));
   if (fits(ours) && !ours.program) return {...base, status: 'verified', remove: REMOVE};
   // A rule from an earlier version scoped to this exact program still works today, but stops after an update.
