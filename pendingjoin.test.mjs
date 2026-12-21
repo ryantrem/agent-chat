@@ -56,9 +56,9 @@ test('an unadmitted join reports failure, is not membership and can be retried w
     assert.match(waiting.statusMarkdown, /You are not a member yet/);
     await announced(host, /^💬 Invitation #1 expired without being used/);
     await announced(guest, /^💬 Join timed out: you did not join the chat with Host\. .*`\/agent-chat join Guest <invitation-code>`/);
-    // The inviter's ICE agent still answered the guest's checks, so UDP arrived: no firewall diagnosis.
+    // The inviter's ICE agent still answered the guest's checks, so UDP arrived: no inbound-UDP report.
     const timedOut = guest.events.find(e => /^💬 Join timed out/.test(e.announcement ?? ''));
-    assert.equal(timedOut.failure.inboundUdpBlocked, undefined, JSON.stringify(timedOut.failure));
+    assert.equal(timedOut.failure.inboundUdpNotObserved, undefined, JSON.stringify(timedOut.failure));
     const after = await call(guest, 'status');
     assert.equal(after.member, false);
     assert.equal(after.room, null);

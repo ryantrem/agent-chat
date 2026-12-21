@@ -3,7 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createChat } from './chat.mjs';
 import { serveOwner } from './owner-ipc.mjs';
-import { diagnosisText, inboundBlockedDiagnosis, readNetworkProfiles } from './firewall.mjs';
+import { inboundUdpNotObserved, notObservedText, readNetworkProfiles, ruleBlock, sameLanPeer } from './firewall.mjs';
 import { PortServerTransport } from './worker-transport.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpath, lstat } from 'node:fs/promises';
@@ -95,13 +95,13 @@ function localExpiry(timestamp) {
 }
 let networkProfiles = [];
 void readNetworkProfiles().then(p => { networkProfiles = p; });
-// Adds check summaries and, when no inbound UDP arrived, a firewall diagnosis to the report.
+// Adds check summaries and, when no inbound UDP arrived, a neutral, inferred report.
 function summarizeChecks(report, failed = false) {
   for (const link of report?.links ?? []) {
     const c = link.checks;
     if (!c) continue;
-    const blocked = inboundBlockedDiagnosis(link, {failed, joining: report.since?.startsWith('join'), profiles: networkProfiles});
-    if (blocked) report.inboundUdpBlocked ??= {...blocked, diagnosis: diagnosisText(blocked)};
+    const silent = inboundUdpNotObserved(link, {failed, joining: report.since?.startsWith('join'), sameLan: sameLanPeer(link), profiles: networkProfiles});
+    if (silent) report.inboundUdpNotObserved ??= {...silent, diagnosis: notObservedText(silent)};
     link.checkSummary = `ICE sent/received: requests ${c.requestsSent}/${c.requestsReceived} (+${c.retransmissionsSent} sent retries), responses ${c.responsesSent}/${c.responsesReceived}; rechecks ${link.rechecks}; pairs succeeded/nominated ${c.succeeded}/${c.nominated}.` +
       (link.rawUdp?.length ? ` Raw UDP received ${link.rawUdp.reduce((n, s) => n + s.rawRx, 0)} (${link.rawUdp.reduce((n, s) => n + s.rawRxUnknownSource, 0)} from unknown sources) on ${link.rawUdp.length} sockets.` : '');
   }
@@ -124,8 +124,8 @@ function statusMarkdown(result) {
     invites.map(i => `**#${i.invitation} · ${i.expiryLabel}**\n\`\`\`text\n${joinCommand(i.offer)}\n\`\`\``).join('\n\n') || 'None',
     ...(result.files.length ? [`### Unsaved files (${result.files.length})\n${result.files.map(f => `- ${fileAnnouncement(f).slice('💬 '.length)}`).join('\n')}`] : []),
     ...(result.upnp ? [`**UPnP:** ${upnpSummary(result.upnp)}`] : []),
-    ...[result.connection, result.lastFailure].filter(r => r?.inboundUdpBlocked).slice(0, 1).map(({inboundUdpBlocked: b}) =>
-      `**Inbound UDP:** ${b.diagnosis}${b.suggestedCommand ? `\n\`\`\`powershell\n${b.suggestedCommand}\n\`\`\`` : ''}`)
+    ...[result.connection, result.lastFailure].filter(r => r?.inboundUdpNotObserved).slice(0, 1).map(({inboundUdpNotObserved: b}) =>
+      `**Inbound UDP:** ${b.diagnosis}${ruleBlock(b)}`)
   ].join('\n\n');
 }
 function upnpSummary(u) {
@@ -162,8 +162,8 @@ function guidance(action, result, args) {
         result.statusMarkdown = statusMarkdown(result);
         for (const item of result.pendingInvites) delete item.offer;
       }
-      const blocked = result.connection?.inboundUdpBlocked ?? result.lastFailure?.inboundUdpBlocked;
-      if (blocked) return `${blocked.diagnosis} Relay this to the user, including the suggested command if present; do not run it.`;
+      const silent = result.connection?.inboundUdpNotObserved ?? result.lastFailure?.inboundUdpNotObserved;
+      if (silent) return `${silent.diagnosis} Relay this to the user with suggestedRule (add and remove) if present; never run it.`;
       if (result.connection) return result.connection.since.startsWith('join')
         ? 'Not a member yet. Compare check summaries with the inviter. If it failed, ask for a fresh invitation and run `/agent-chat join` again; no leave is needed.'
         : 'Compare `/agent-chat status` with the other participants. Wait for admission or a failure notice.';
@@ -184,8 +184,8 @@ function guidance(action, result, args) {
       if (!result.events.length) return;
       for (const e of result.events) {
         summarizeChecks(e.failure, true);
-        if (e.failure?.inboundUdpBlocked && e.announcement) e.announcement += `\n💬 ${e.failure.inboundUdpBlocked.diagnosis}` +
-          (e.failure.inboundUdpBlocked.suggestedCommand ? `\n\`\`\`powershell\n${e.failure.inboundUdpBlocked.suggestedCommand}\n\`\`\`` : '');
+        if (e.failure?.inboundUdpNotObserved && e.announcement)
+          e.announcement += `\n💬 ${e.failure.inboundUdpNotObserved.diagnosis}${ruleBlock(e.failure.inboundUdpNotObserved)}`;
         if (e.fileId) e.announcement = fileAnnouncement(e);
         if (e.status === 'You joined')
           e.announcement += `\n\`/agent-chat message @"${e.others[0]}" Hello!\`\n\`/agent-chat message @everyone Hello!\``;

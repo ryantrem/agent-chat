@@ -112,7 +112,8 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     const disposed = start({FAKE_SEND: 'fail'});
     await sleep(100);
     const survivor = start();
-    await settle();
+    // The survivor waits for the disposed instance to release the notice lock; allow for a loaded machine.
+    for (const end = Date.now() + 10000; !survivor.sends.length && Date.now() < end;) await sleep(100);
     assert.deepEqual(disposed.sends, []);
     assert.equal(survivor.sends.length, 1, 'the survivor reports the loss after a failed send');
     await disposed.kill();

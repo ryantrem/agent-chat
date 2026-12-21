@@ -433,24 +433,33 @@ totals. If the peer's checks are sent but `rawRx` stays at zero, the packets
 are dropped before reaching this process (for example by a router or the OS
 firewall). Counting does not change delivery.
 
-**Firewall diagnosis.** When a join or admission fails, or ICE checks have run
-for 15 seconds without a selected pair, and local checks were sent but `rawRx`
-is zero on every ICE socket, `peer_status` and the failure notice add
-`inboundUdpBlocked`: no inbound UDP reached Agent Chat, and a local firewall
-(on Windows, Windows Defender Firewall) is likely blocking inbound UDP for the
-host process. It names that executable (`hostExecutable`, the Copilot runtime
-that runs Agent Chat) and, on Windows, the network profiles and a suggested
-command for the user to run in an elevated PowerShell:
+**No inbound UDP observed.** When a join or admission fails, or ICE checks
+have run for 15 seconds without a selected pair, and local checks were sent
+but `rawRx` is zero on every ICE socket, `peer_status` and the failure notice
+add `inboundUdpNotObserved`: no inbound UDP observed on any ICE socket. The cause is inferred, not observed. Possible
+causes are a local firewall blocking inbound UDP for the host program (on
+Windows, Windows Defender Firewall) or the peer's packets not reaching this
+machine (the peer's NAT or firewall, or a router in between). A peer behind
+symmetric NAT, such as a cloud VM, also sees zero inbound UDP when it cannot
+receive the other side's checks, so silence alone does not show a local
+firewall. Only when the peer is a different host on this machine's subnet
+(no NAT in between) does it set `localFirewallLikely`. It names the host
+program (`hostExecutable`, the Copilot runtime that runs Agent Chat) and, on
+Windows, the network profiles and a temporary `suggestedRule`. Without
+`localFirewallLikely`, try it only if the peer's `/agent-chat status` shows ICE
+requests sent and raw UDP received from you. The rule allows inbound UDP for
+that program only, on the current network profile only, and comes with its
+removal command:
 
 ```powershell
-New-NetFirewallRule -DisplayName 'Agent Chat (Copilot) UDP' -Direction Inbound -Action Allow -Protocol UDP -Program '<hostExecutable>' -Profile Private,Public
+New-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP' -Direction Inbound -Action Allow -Protocol UDP -Program '<hostExecutable>' -Profile <current profile>
+# Remove it when done:
+Remove-NetFirewallRule -DisplayName 'Agent Chat temporary inbound UDP'
 ```
 
-On a trusted home network you can instead mark the network Private and use
-`-Profile Private`. The path is versioned, so a Copilot update may need a new
-rule. Agent Chat never changes firewall settings. A peer behind symmetric NAT
-(for example a cloud VM) can only reach a host whose firewall admits
-unsolicited inbound UDP.
+The user runs and removes it in an elevated PowerShell. Agent Chat never runs
+it or changes firewall settings. The program path is versioned and changes when
+Copilot updates, so an old rule stops matching; remove it and add a new one.
 
 - **Invitation expired** means no timely acceptance. **Post-accept timeout**
   means the inviter's separate 45-second budget ran out. It includes roster
