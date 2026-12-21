@@ -1,0 +1,209 @@
+import { execFile } from 'node:child_process';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { DEFAULT_RANGE, PORTS_ENV, SETUP_SOURCE, configuredPorts, parsePortRange, samePath, setupPath, socketOwner } from './udpports.mjs';
+
+// Read-only firewall check. Agent Chat never changes firewall settings and never runs anything elevated: it reads
+// the current state, and when a rule is likely needed it shows exact, literal commands for the user to run
+// in their own administrator window. A later read-only check verifies the rule before Agent Chat relies on it.
+export const RULE = 'Agent Chat inbound UDP';
+export const GROUP = 'Agent Chat';
+// Created by hand from earlier diagnostics; the replacement command removes it too.
+export const LEGACY_RULE = 'Agent Chat temporary inbound UDP';
+export const SOCKETFILTERFW = '/usr/libexec/ApplicationFirewall/socketfilterfw';
+const PROFILES = ['Domain', 'Private', 'Public'];
+const CATEGORY = {Public: 'Public', Private: 'Private', DomainAuthenticated: 'Domain'};
+
+export const powershellPath = () => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+
+function exec(file, args, {timeout = 30000, env} = {}) {
+  return new Promise(resolve => execFile(file, args, {windowsHide: true, timeout, env: {...process.env, ...env}},
+    (error, stdout) => resolve({code: error ? (typeof error.code === 'number' ? error.code : -1) : 0, stdout: String(stdout ?? '')})));
+}
+export const powershell = (command, opts) => exec(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', command], opts);
+
+// Non-elevated read: Agent Chat's rules (by name, so netsh-made rules count too), enabled inbound rules on the
+// host program (a Block rule overrides any allow rule; an allow rule may already cover it), the active
+// firewall profiles including Group Policy, and the current network categories.
+export const READ = `$ErrorActionPreference = 'SilentlyContinue'
+function Describe($r) {
+  $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallApplicationFilter
+  [pscustomobject]@{ name = [string]$r.DisplayName; group = [string]$r.Group; enabled = [string]$r.Enabled; direction = [string]$r.Direction;
+    action = [string]$r.Action; profile = [string]$r.Profile; protocol = [string]$p.Protocol; localPort = [string]($p.LocalPort -join ','); program = [string]$a.Program }
+}
+$ours = @(Get-NetFirewallRule -DisplayName '${RULE}') + @(Get-NetFirewallRule -DisplayName '${LEGACY_RULE}') + @(Get-NetFirewallRule -Group '${GROUP}')
+[ordered]@{
+  rules = @($ours | Where-Object { $_ } | Sort-Object -Property Name -Unique | ForEach-Object { Describe $_ })
+  hostRules = @(Get-NetFirewallApplicationFilter -Program $env:AGENT_CHAT_HOST | Get-NetFirewallRule |
+    Where-Object { [string]$_.Enabled -eq 'True' -and [string]$_.Direction -eq 'Inbound' } | ForEach-Object { Describe $_ })
+  profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { [pscustomobject]@{ name = [string]$_.Name; enabled = [string]$_.Enabled; allowLocalRules = [string]$_.AllowLocalFirewallRules } })
+  categories = @(Get-NetConnectionProfile | ForEach-Object { [string]$_.NetworkCategory })
+} | ConvertTo-Json -Compress -Depth 4`;
+
+const list = v => Array.isArray(v) ? v : v == null ? [] : [v];
+const short = (s, max = 128) => String(s ?? '').replace(/[\p{Cc}\p{Cf}]/gu, '').slice(0, max);
+const rule = r => ({name: short(r.name), enabled: r.enabled === 'True', inbound: r.direction === 'Inbound',
+  allow: r.action === 'Allow', block: r.action === 'Block', profile: short(r.profile, 64), protocol: short(r.protocol, 16),
+  localPort: short(r.localPort, 64), ...(r.program && r.program !== 'Any' && {program: short(r.program, 260)})});
+
+export function parseWindows(stdout) {
+  const raw = JSON.parse(stdout);
+  return {rules: list(raw.rules).map(rule), hostRules: list(raw.hostRules).map(rule),
+    profiles: list(raw.profiles).map(p => ({name: short(p.name, 16), enabled: p.enabled !== 'False', allowLocalRules: p.allowLocalRules !== 'False'})),
+    currentProfiles: [...new Set(list(raw.categories).map(c => CATEGORY[c]).filter(Boolean))]};
+}
+
+export function ruleProfiles(text) {
+  if (/\bAny\b/i.test(text ?? '')) return [...PROFILES];
+  return PROFILES.filter(p => new RegExp(`\\b${p}\\b`, 'i').test(text ?? ''));
+}
+
+// An absolute local Windows path to an .exe with nothing PowerShell, cmd or the firewall could misread.
+export const validProgram = p => typeof p === 'string' && p.length <= 260 && /^[A-Za-z]:\\[^\0-\x1f"*?<>|`$%^&]+\.exe$/i.test(p) && !/\\\.\.?(\\|$)/.test(p);
+const psQuote = s => `'${String(s).replace(/'/g, "''")}'`;
+
+export function windowsCommands({range, profiles, program, replace = false, legacy = false}) {
+  if (!parsePortRange(range)?.range || !/^\d{4,5}-\d{4,5}$/.test(range)) throw Error('Invalid port range');
+  if (!profiles.length || !profiles.every(p => PROFILES.includes(p))) throw Error('Invalid network profile');
+  if (!validProgram(program)) throw Error('Agent Chat cannot give a firewall command for this program path');
+  const names = [...(replace ? [RULE] : []), ...(legacy ? [LEGACY_RULE] : [])];
+  const psRemove = names.map(n => `Remove-NetFirewallRule -DisplayName ${psQuote(n)} -ErrorAction SilentlyContinue; `).join('');
+  const cmdRemove = names.map(n => `netsh advfirewall firewall delete rule name="${n}" & `).join('');
+  return {
+    powershell: {
+      add: `${psRemove}New-NetFirewallRule -DisplayName ${psQuote(RULE)} -Group ${psQuote(GROUP)} -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${range} -Program ${psQuote(program)} -Profile ${profiles.join(',')}`,
+      remove: `Remove-NetFirewallRule -DisplayName ${psQuote(RULE)}`
+    },
+    cmd: {
+      add: `${cmdRemove}netsh advfirewall firewall add rule name="${RULE}" dir=in action=allow protocol=UDP localport=${range} program="${program}" profile=${profiles.map(p => p.toLowerCase()).join(',')} enable=yes`,
+      remove: `netsh advfirewall firewall delete rule name="${RULE}"`
+    }
+  };
+}
+const REMOVE = {powershell: `Remove-NetFirewallRule -DisplayName ${psQuote(RULE)}`, cmd: `netsh advfirewall firewall delete rule name="${RULE}"`};
+
+const coversAll = (r, profiles) => profiles.every(p => ruleProfiles(r.profile).includes(p));
+const anyPort = p => !p || /^Any$/i.test(p);
+
+// Decides from a read-only state whether a rule is likely needed and which literal commands to show.
+export function assessWindows(state, {host = socketOwner(), range = DEFAULT_RANGE} = {}) {
+  const enabled = state.profiles.filter(p => p.enabled).map(p => p.name);
+  const current = state.currentProfiles.length ? state.currentProfiles : ['Private', 'Public'];
+  const guarded = current.filter(p => enabled.includes(p));
+  const ours = state.rules.find(r => r.name === RULE);
+  const legacy = state.rules.some(r => r.name === LEGACY_RULE);
+  const blocking = [...new Set(state.hostRules.filter(r => r.block && ['UDP', 'Any'].includes(r.protocol)).map(r => r.name))];
+  const base = {platform: 'win32', hostExecutable: host, range, currentProfiles: state.currentProfiles, firewallProfiles: guarded,
+    rule: ours ?? null, blocking};
+  const ignoring = guarded.filter(p => state.profiles.find(x => x.name === p)?.allowLocalRules === false);
+  if (ignoring.length) return {...base, status: 'policy', policyIgnoresLocalRules: ignoring};
+  if (!guarded.length) return {...base, status: 'off'};
+  const matches = r => r?.enabled && r.inbound && r.allow && r.protocol === 'UDP' && r.localPort === range && samePath(r.program, host) && coversAll(r, guarded);
+  if (matches(ours)) return {...base, status: 'verified', remove: REMOVE};
+  const allowedBy = state.hostRules.find(r => r.name !== RULE && r.allow && ['UDP', 'Any'].includes(r.protocol) && anyPort(r.localPort) && coversAll(r, guarded));
+  if (allowedBy && !blocking.length) return {...base, status: 'allowed', allowedBy: allowedBy.name};
+  if (!validProgram(host)) return {...base, status: 'unsupported-path'};
+  const status = !ours ? 'recommended' : ours.program && !samePath(ours.program, host) ? 'stale' : 'mismatch';
+  const profiles = PROFILES.filter(p => guarded.includes(p) || (ours && ruleProfiles(ours.profile).includes(p)));
+  return {...base, status, profiles, commands: windowsCommands({range, profiles, program: host, replace: !!ours, legacy})};
+}
+
+// macOS Application Firewall, read without sudo.
+export async function readMac({run = exec, host = socketOwner()} = {}) {
+  const ask = async (...args) => (await run(SOCKETFILTERFW, args, {timeout: 10000})).stdout;
+  const [global, blockAll, stealth, app] = await Promise.all([ask('--getglobalstate'), ask('--getblockall'), ask('--getstealthmode'), ask('--getappblocked', host)]);
+  if (!global.trim()) throw Error('Could not read the macOS application firewall state');
+  const on = s => /enabled|state = [12]/i.test(s) && !/disabled|state = 0/i.test(s);
+  return {on: on(global), blockAll: on(blockAll), stealth: on(stealth),
+    app: /not part|not found|no such|is not in/i.test(app) ? 'unlisted' : /permitted|allowed/i.test(app) ? 'allowed' : /blocked/i.test(app) ? 'blocked' : 'unknown'};
+}
+
+const shQuote = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
+export function assessMac(state, {host = socketOwner()} = {}) {
+  const base = {platform: 'darwin', hostExecutable: host, firewallOn: state.on, blockAll: state.blockAll, stealth: state.stealth, app: state.app};
+  const fw = `sudo ${SOCKETFILTERFW}`;
+  if (!state.on) return {...base, status: 'off'};
+  if (state.blockAll) return {...base, status: 'block-all', commands: {terminal: {add: `${fw} --setblockall off`, remove: `${fw} --setblockall on`}}};
+  if (state.app === 'blocked') return {...base, status: 'blocked', commands: {terminal: {add: `${fw} --unblockapp ${shQuote(host)}`, remove: `${fw} --blockapp ${shQuote(host)}`}}};
+  if (state.app === 'allowed') return {...base, status: 'allowed'};
+  // Not listed: macOS may or may not block it, so the command is only for after a failed connection.
+  return {...base, status: 'unlisted', commands: {terminal: {add: `${fw} --add ${shQuote(host)} && ${fw} --unblockapp ${shQuote(host)}`, remove: `${fw} --remove ${shQuote(host)}`}}};
+}
+
+// Runs the read-only check and, on Windows, records the port range only once a matching rule is verified, so
+// Agent Chat uses those ports for new links. A recorded range is forgotten when its rule is gone.
+export async function check({platform = process.platform, run, host = socketOwner(), env = process.env, path = setupPath()} = {}) {
+  if (platform === 'darwin') return assessMac(await readMac({...(run && {run}), host}), {host});
+  if (platform !== 'win32') return {platform, status: 'unsupported'};
+  const fromEnv = parsePortRange(env[PORTS_ENV]);
+  if (fromEnv?.error) throw Error(fromEnv.error);
+  const {code, stdout} = await (run ?? powershell)(READ, {env: {AGENT_CHAT_HOST: host}});
+  if (code !== 0) throw Error('Could not read Windows Defender Firewall settings');
+  const result = assessWindows(parseWindows(stdout), {host, range: (fromEnv ?? parsePortRange(DEFAULT_RANGE)).label});
+  const recorded = configuredPorts({}, path);
+  if (result.status === 'verified' && !fromEnv) {
+    if (recorded?.label !== result.range || !samePath(recorded.program, host)) {
+      mkdirSync(dirname(path), {recursive: true});
+      writeFileSync(path, JSON.stringify({range: result.range, rule: RULE, program: host}) + '\n');
+    }
+  } else if (!result.rule && recorded?.source === SETUP_SOURCE) rmSync(path, {force: true});
+  return {...result, usingRange: configuredPorts(env, path)?.label ?? null};
+}
+
+const fence = (lang, text) => `\`\`\`${lang}\n${text}\n\`\`\``;
+const MAYBE = 'A rule only matters when the other side cannot reach this computer first, for example a peer behind a strict or symmetric NAT such as a cloud VM. Most connections work without one, so this is a precaution, not a confirmed problem.';
+const ADMIN_PS = 'Open **Windows PowerShell** as administrator: Start menu, type `PowerShell`, right-click **Windows PowerShell**, choose **Run as administrator**. Paste and run:';
+
+// The text shown for /agent-chat firewall. Commands are literal and complete; Agent Chat never runs them.
+export function instructions(r) {
+  const head = '💬 **Agent Chat firewall check** (read-only; Agent Chat never changes firewall settings)';
+  const lines = [head];
+  if (r.platform === 'win32') {
+    const where = r.firewallProfiles?.length ? `${r.firewallProfiles.join(' and ')} network` : 'network';
+    switch (r.status) {
+      case 'off': lines.push('Windows Defender Firewall is off for the current network type, so no rule is needed.'); break;
+      case 'policy': lines.push(`Your organization's Group Policy ignores local firewall rules on ${r.policyIgnoresLocalRules.join(' and ')} networks, so a rule you add would have no effect. Ask your IT administrator to allow inbound UDP for ${r.hostExecutable}.`); break;
+      case 'unsupported-path': lines.push(`Agent Chat cannot give an exact command for the program path ${r.hostExecutable}.`); break;
+      case 'allowed': lines.push(`The existing Windows rule "${r.allowedBy}" already allows inbound UDP for ${r.hostExecutable}, so no Agent Chat rule is needed.`); break;
+      case 'verified':
+        lines.push(`Verified: the rule "${RULE}" allows inbound UDP to local ports ${r.range} on ${r.rule.profile} networks, only for ${r.hostExecutable}. Agent Chat uses ${r.usingRange ? `ports ${r.usingRange}` : 'these ports'} for new invitations and joins.`);
+        lines.push('To remove it later, run this in an administrator Windows PowerShell:', fence('powershell', r.remove.powershell), 'Or in an administrator Command Prompt:', fence('bat', r.remove.cmd));
+        break;
+      default: {
+        const lead = r.status === 'stale'
+          ? `The rule "${RULE}" was made for ${r.rule.program}, which no longer matches the current Copilot program ${r.hostExecutable} (Copilot was updated). The command below replaces it.`
+          : r.status === 'mismatch'
+            ? `The rule "${RULE}" does not match what Agent Chat needs (ports ${r.range}, program ${r.hostExecutable}, ${r.profiles.join(' and ')} networks). The command below replaces it.`
+            : `Windows Defender Firewall is on for this ${where} and no rule lets peers reach Agent Chat.`;
+        lines.push(`${lead} ${MAYBE}`);
+        lines.push(`If you want the rule (or a connection failed with "No inbound UDP observed"), add it yourself. ${ADMIN_PS}`, fence('powershell', r.commands.powershell.add));
+        lines.push('Or open **Command Prompt** with **Run as administrator** and run:', fence('bat', r.commands.cmd.add));
+        lines.push(`It allows inbound UDP to local ports ${r.range} on ${r.profiles.join(' and ')} networks, only for ${r.hostExecutable} (the program that runs Agent Chat). Then run \`/agent-chat firewall\` again: Agent Chat checks the rule (read-only) and, once it matches, uses only these ports for new invitations and joins. After a Copilot update the program path changes and this check shows a replacement command.`);
+        lines.push('To remove it later (also as administrator), in Windows PowerShell:', fence('powershell', r.commands.powershell.remove), 'or in Command Prompt:', fence('bat', r.commands.cmd.remove));
+      }
+    }
+    if (r.blocking?.length) lines.push(`Warning: the Windows rule${r.blocking.length > 1 ? 's' : ''} ${r.blocking.map(n => `"${n}"`).join(', ')} block${r.blocking.length > 1 ? '' : 's'} inbound traffic for ${r.hostExecutable} and override${r.blocking.length > 1 ? '' : 's'} any allow rule. Disable or delete ${r.blocking.length > 1 ? 'them' : 'it'} in Windows Defender Firewall with Advanced Security > Inbound Rules.`);
+    return lines.join('\n\n');
+  }
+  if (r.platform === 'darwin') {
+    switch (r.status) {
+      case 'off': lines.push('The macOS application firewall is off, so no change is needed.'); break;
+      case 'allowed': lines.push(`The macOS application firewall allows incoming connections for ${r.hostExecutable}; no change is needed.`); break;
+      case 'block-all': lines.push(`The macOS application firewall blocks all incoming connections, which also blocks Agent Chat peers that cannot reach this Mac first. ${MAYBE} To allow incoming connections, open **Terminal** and run (it asks for your password):`, fence('sh', r.commands.terminal.add), 'To turn blocking back on later:', fence('sh', r.commands.terminal.remove)); break;
+      case 'blocked': lines.push(`The macOS application firewall blocks incoming connections for ${r.hostExecutable}. ${MAYBE} To allow it, open **Terminal** and run (it asks for your password):`, fence('sh', r.commands.terminal.add), 'To block it again later:', fence('sh', r.commands.terminal.remove)); break;
+      default: lines.push(`The macOS application firewall is on and ${r.hostExecutable} is not in its list, so it may or may not block peers. ${MAYBE} Only if a connection failed with "No inbound UDP observed", open **Terminal** and run (it asks for your password):`, fence('sh', r.commands.terminal.add), 'To remove it later:', fence('sh', r.commands.terminal.remove));
+    }
+    if (r.status !== 'off' && r.status !== 'allowed') lines.push('Then run `/agent-chat firewall` again to check.');
+    return lines.join('\n\n');
+  }
+  return `${head}\n\nAgent Chat has no firewall check for this platform.`;
+}
+
+// One sentence for create and join when the background check found that a rule may be needed.
+export function hint(r) {
+  if (!r) return '';
+  if (r.status === 'stale') return " Agent Chat's Windows firewall rule was made for an earlier Copilot version and no longer applies; run `/agent-chat firewall` for the exact command to replace it.";
+  if (['recommended', 'mismatch'].includes(r.status) || (r.platform === 'darwin' && ['block-all', 'blocked'].includes(r.status)))
+    return ' Your firewall may block peers that cannot reach you first (for example behind a strict NAT such as a cloud VM). Run `/agent-chat firewall` for the exact command to run yourself if a connection fails.';
+  return '';
+}

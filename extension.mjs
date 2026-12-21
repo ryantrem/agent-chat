@@ -104,9 +104,8 @@ async function elicit({params}) {
     if (path?.action !== 'accept' || typeof folder !== 'string' || !folder.trim()) return invalid;
     return {action: 'accept', content: {destination: 'custom', folder}};
   }
-  const key = params.requestedSchema.properties.approve ? 'approve' : 'send';
   return await session.ui.confirm(params.message) === true
-    ? {action: 'accept', content: {[key]: true}} : {action: 'decline'};
+    ? {action: 'accept', content: {send: true}} : {action: 'decline'};
 }
 function inboxNotification({params}) {
   if (params.logger !== 'agent-chat' || !['inbox-ready', 'file-ready', 'text-ready'].includes(params.data)) return;
@@ -169,9 +168,7 @@ const definitions = tools.map(({name, description, inputSchema}) => {
     }
     const result = await client.callTool({name, arguments: args ?? {}}, undefined,
       name === 'peer_file' ? {timeout: 180000, onprogress() {}, resetTimeoutOnProgress: true} :
-      name === 'peer_read' ? {timeout: 100000} :
-      // Waits for the in-app confirmation and the Windows administrator prompt.
-      name === 'peer_firewall' ? {timeout: 330000} : undefined);
+      name === 'peer_read' ? {timeout: 100000} : undefined);
     if (handoff && !result.isError) {
       const data = JSON.parse(result.content[0].text);
       data.copied = await copyCommand(data.command).catch(() => false);

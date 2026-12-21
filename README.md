@@ -200,14 +200,13 @@ Remove the personal skill file separately to uninstall.
 /agent-chat stop-waiting
 /agent-chat status
 /agent-chat firewall
-/agent-chat firewall allow
-/agent-chat firewall remove
 /agent-chat leave
 ```
 
-`/agent-chat firewall allow` and `remove` are Windows only. Each asks for
-confirmation in the app and then shows one Windows administrator prompt. See
-[Windows firewall setup](#windows-firewall-setup-one-click).
+`/agent-chat firewall` is a read-only check of the Windows or macOS firewall.
+When a rule is likely needed it shows the exact command for you to run in an
+administrator window; Agent Chat never runs it. See
+[Firewall check](#firewall-check-you-run-the-command).
 
 In `/agent-chat create <your-display-name>` and
 `/agent-chat join <your-display-name> <invitation-code>`, your display name
@@ -454,89 +453,113 @@ firewall. The report never names the local firewall as the likely cause:
 that would need proof that the peer received this side's candidates and sent
 checks to it, and the peer can only report over an already open connection.
 It names the host program (`hostExecutable`, the Copilot runtime that runs
-Agent Chat) and, on Windows, the network profiles and the one-click setup
+Agent Chat) and, on Windows and macOS, points to the read-only firewall check
 below (`suggestedAction`). Use it if the peer's `/agent-chat status` shows ICE
 requests sent and raw UDP received from this side (`localFirewallEvidence`).
 
-### Windows firewall setup (one click)
+### Firewall check (you run the command)
 
 Windows Defender Firewall blocks unsolicited inbound UDP on Public networks
-unless a rule allows it, so peers behind symmetric NAT (such as cloud VMs)
-cannot reach Agent Chat there. Agent Chat can add a narrow rule for you, only
-when you ask:
+unless a rule allows it, so a peer that cannot be reached first (for example
+behind a strict or symmetric NAT such as a cloud VM) cannot reach Agent Chat.
+Most connections work without a rule, because the firewall admits replies to
+traffic this computer sent. Agent Chat never changes firewall settings and
+never runs anything elevated. It only reads the current state and, when a rule
+is likely needed, shows the exact command for you to run yourself:
 
 ```text
-/agent-chat firewall allow
+/agent-chat firewall
 ```
 
-1. Agent Chat shows a confirmation in the app describing the exact rule:
-   **Agent Chat inbound UDP**, allowing inbound UDP to local ports
-   `42800-42863` on the current network type (for example Public), plus any
-   network type the rule already covers, **only for the program** that runs
-   Agent Chat (the current `copilot.exe` path). Both conditions must match.
-   That program is the one that owns Agent Chat's UDP sockets: the desktop
-   app runs each extension as `...\copilot-sdk\cli\<version>\copilot.exe
+**On Windows** the read-only check looks at whether the firewall is on for
+the current network type, Agent Chat's rule, other enabled rules for the
+program that runs Agent Chat (an existing allow rule makes a new one
+unnecessary; a Block rule overrides any allow rule) and whether Group Policy
+ignores local rules. When a rule is likely needed it shows:
+
+1. Which window to open: Start menu, type `PowerShell`, right-click
+   **Windows PowerShell**, choose **Run as administrator** (or **Command
+   Prompt** with **Run as administrator**).
+2. One literal command for each, with no placeholders, for example:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName 'Agent Chat inbound UDP' -Group 'Agent Chat' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 42800-42863 -Program 'C:\Users\you\AppData\Local\copilot-sdk\cli\1.0.126-4\copilot.exe' -Profile Public
+   ```
+
+   ```bat
+   netsh advfirewall firewall add rule name="Agent Chat inbound UDP" dir=in action=allow protocol=UDP localport=42800-42863 program="C:\Users\you\AppData\Local\copilot-sdk\cli\1.0.126-4\copilot.exe" profile=public enable=yes
+   ```
+
+   The rule allows inbound UDP only to local ports `42800-42863` (or
+   `AGENT_CHAT_UDP_PORTS`), only for the program that owns Agent Chat's
+   sockets, on the current network types plus any the rule already covers.
+   That program is the desktop app's versioned `copilot.exe`: it runs each
+   extension as `...\copilot-sdk\cli\<version>\copilot.exe
    extension_bootstrap.mjs`, and Agent Chat's server is a worker thread in
    that process. With `node server.mjs --owner` it is that `node.exe`.
-2. After you approve, Windows shows one administrator (UAC) prompt.
-3. Agent Chat verifies the rule, records the range and program in
-   `~/.peer-chat/firewall.json` and uses only those ports for new invitations
-   and joins, immediately and without a restart. Existing connections keep
-   their ports; retry a failed connection with a fresh invitation.
+3. The matching removal commands:
+   `Remove-NetFirewallRule -DisplayName 'Agent Chat inbound UDP'` or
+   `netsh advfirewall firewall delete rule name="Agent Chat inbound UDP"`.
 
-Declining either prompt changes nothing. Agent Chat never runs this on its
-own, from a peer message, or when Windows would skip the administrator prompt
-(the in-app confirmation is always required). On a Windows Public network,
-`/agent-chat create` and `/agent-chat join` mention the command once so you
-know it exists before a connection fails.
+After you run it, run `/agent-chat firewall` again. Once a read-only check
+verifies that the rule exists and matches (enabled, inbound, allow, UDP, the
+port range, the current program and network types), Agent Chat records the
+range in `~/.peer-chat/firewall.json` and uses only those ports for new
+invitations and joins, immediately and without a restart. Existing
+connections keep their ports; retry a failed connection with a fresh
+invitation. When the rule is gone, the next check forgets the range and new
+connections use random ports again.
 
-**After a Copilot update.** The program path is versioned
-(`...\copilot-sdk\cli\<version>\copilot.exe`), so an update makes the rule
-stale: it still names the old path and no longer admits anything. Agent Chat
-compares the recorded program with the running one on every `/agent-chat
-create` and `/agent-chat join` (no firewall read needed) and says the rule was
-made for an earlier Copilot version. `/agent-chat firewall` shows the old and
-current program, and the no-inbound-UDP diagnosis offers the same repair. The
-repair is the same command, `/agent-chat firewall allow`: one confirmation
-(which names the rule it replaces) and one Windows prompt. It deletes the old
-rule and adds the new one in the same elevated step, so no orphaned rules
-remain. Nothing is repaired automatically.
+No command is shown when the firewall is off for the current network type or
+an existing rule already allows the program. If Group Policy ignores local
+rules, no command would help, so it asks you to contact your IT administrator.
+For a Block rule on the program it names the rule to disable in Windows
+Defender Firewall with Advanced Security.
 
-Remove it the same way, with one confirmation and one Windows prompt:
+`/agent-chat create`, `/agent-chat join` and `/agent-chat invite` mention
+`/agent-chat firewall` once when a background read-only check found a rule
+likely needed. In the desktop app that check runs 10 seconds after Agent Chat
+starts, or at the first create, join or invite. The "No inbound UDP observed"
+diagnosis also points to it.
 
-```text
-/agent-chat firewall remove
-```
+**After a Copilot update.** The program path is versioned, so an update makes
+the rule stale: it names the old path and no longer admits anything. The check
+reports it and shows one command that removes the old rule (and any earlier
+hand-made **Agent Chat temporary inbound UDP** rule) and adds the new one, so
+no orphaned rules remain.
 
-That deletes the rule (and any earlier hand-made **Agent Chat temporary
-inbound UDP** rule) and the recorded range, so new connections use random
-ports again. `/agent-chat firewall` alone shows the rule, its program, whether
-it is stale, the network type, any Block rule on the Copilot program that
-overrides allow rules (Windows creates one if someone chose to block it when
-Windows asked), and whether Group Policy ignores local rules, in which case
-setup refuses and you need your IT administrator.
+**On macOS** the check reads the application firewall without `sudo`
+(`socketfilterfw --getglobalstate`, `--getblockall`, `--getstealthmode` and
+`--getappblocked`). It shows nothing when the firewall is off or already
+allows the program. If it blocks all incoming connections or blocks the
+program, it shows the exact Terminal command (`sudo
+/usr/libexec/ApplicationFirewall/socketfilterfw --setblockall off` or
+`--unblockapp '<program path>'`) and how to undo it. If the program is not
+listed, macOS may or may not block it, so the `--add` and `--unblockapp`
+command is offered only for use after a connection failed with "No inbound
+UDP observed".
 
 **Tradeoffs.** Scoping to both ports and program means other programs cannot
-use the opening, but the rule needs one repair (two prompts) after each
-Copilot CLI update that changes the path, and until then peers behind strict
-NATs cannot reach this computer. The rule still covers everything running
-inside that `copilot.exe` process (other extensions or MCP servers it hosts)
-on those 64 ports. The range sits below the Windows dynamic port range (49152
-and up), so other programs' random ports never land in it. Each link uses one
-port per local IPv4 address; when the range is used up, invitations and joins
-fail with "No free UDP port in Agent Chat's firewall port range ...". A
-stable-path helper program would avoid repairs, but needs a copied runtime in
-a user-writable folder, a second process and IPC for every packet, and a
-runtime that no longer updates with Copilot.
+use the opening, but the rule must be replaced (one command) after each
+Copilot CLI update that changes the path. The rule still covers everything
+running inside that `copilot.exe` process (other extensions or MCP servers it
+hosts) on those 64 ports. The range sits below the Windows dynamic port range
+(49152 and up), so other programs' random ports never land in it. Each link
+uses one port per local IPv4 address; when the range is used up, invitations
+and joins fail with "No free UDP port in Agent Chat's firewall port range
+...".
+
 **Optional custom port range.** Set `AGENT_CHAT_UDP_PORTS` to a range of 2 to
 1000 ports between 1024 and 65535 (for example `50000-50019`) in the
-environment Copilot starts with, then restart Copilot. It overrides the setup
-range, and `/agent-chat firewall allow` then opens that range instead. When
-the range is used up, invitations and joins fail with "No free UDP port in
+environment Copilot starts with, then restart Copilot. It always applies, and
+the firewall check then shows commands for that range instead. When the range
+is used up, invitations and joins fail with "No free UDP port in
 AGENT_CHAT_UDP_PORTS=...". An invalid value is reported and blocks new links
 rather than silently using random ports. `peer_status` shows the range in use
 as `udpPorts` with its source, and `/agent-chat status` as **UDP ports**.
 UPnP discovery sockets also stay inside the range.
+
+### Other connection outcomes
 - **Invitation expired** means no timely acceptance. **Post-accept timeout**
   means the inviter's separate 45-second budget ran out. It includes roster
   votes, the direct link, all introductions and readiness. Existing members

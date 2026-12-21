@@ -14,35 +14,35 @@ const link = (over = {}) => ({stage: 'ICE checks', linkSeconds: 40, selected: nu
   checks: {requestsSent: 8, retransmissionsSent: 24}, rawUdp: [{rawRx: 0}, {rawRx: 0}], ...over});
 const win = {platform: 'win32', execPath: exe, profiles: [{interface: 'Wi-Fi', category: 'Public'}]};
 
-test('silence is reported neutrally, never blaming the local firewall, and offers the one-click setup on Windows', () => {
+test('silence is reported neutrally, never blaming the local firewall, and points to the read-only firewall check', () => {
   const d = inboundUdpNotObserved(link(), {...win, failed: true});
   assert.equal(d.inboundUdpNotObserved, true);
   assert.equal(d.inferred, true);
   assert.equal('localFirewallLikely' in d, false);
   assert.match(d.localFirewallEvidence, /peer's \/agent-chat status shows ICE requests sent and raw UDP received/);
   assert.equal(d.hostExecutable, exe);
-  assert.deepEqual(d.suggestedAction, {command: '/agent-chat firewall allow', ports: '42800-42863', setUp: false});
+  assert.deepEqual(d.suggestedAction, {command: '/agent-chat firewall', verified: false});
   const text = notObservedText(d);
   assert.match(text, /^No inbound UDP observed on any ICE socket, .*The cause is inferred, not observed\. Possible causes: a local firewall \(Windows Defender Firewall\).*; or the peer's packets not reaching this machine/);
-  assert.match(text, /If the peer's \/agent-chat status shows ICE requests sent.*can run `\/agent-chat firewall allow`: after a confirmation here and one Windows administrator prompt.*`\/agent-chat firewall remove` undoes it/);
+  assert.match(text, /If the peer's \/agent-chat status shows ICE requests sent.*run `\/agent-chat firewall`: it checks this computer's firewall \(read-only\) and shows the exact command to run yourself in an administrator window/);
+  assert.match(text, /Agent Chat never changes firewall settings\.$/);
   assert.doesNotMatch(text, /likely cause/i);
-  assert.equal(ruleBlock(d), '\n```text\n/agent-chat firewall allow\n```');
-  // Once set up, it points to the status check instead of offering the same change again.
-  const setUp = inboundUdpNotObserved(link(), {...win, failed: true, portRange: '42800-42863', portSource: 'firewall setup', setupProgram: exe.toUpperCase()});
-  assert.deepEqual(setUp.suggestedAction, {command: '/agent-chat firewall', ports: '42800-42863', setUp: true});
-  assert.match(notObservedText(setUp), /firewall rule for UDP ports 42800-42863 is set up; run `\/agent-chat firewall` to check/);
-  assert.equal(ruleBlock(setUp), '');
-  // Made for an older Copilot path: offer to renew it instead.
+  assert.equal(ruleBlock(d), '\n```text\n/agent-chat firewall\n```');
+  // With a verified rule for this program, it points to the check for overriding rules instead.
+  const verified = inboundUdpNotObserved(link(), {...win, failed: true, portRange: '42800-42863', portSource: 'firewall setup', setupProgram: exe.toUpperCase()});
+  assert.deepEqual(verified.suggestedAction, {command: '/agent-chat firewall', verified: true, ports: '42800-42863'});
+  assert.match(notObservedText(verified), /A verified firewall rule already allows Agent Chat's UDP ports 42800-42863; run `\/agent-chat firewall` to check/);
+  assert.equal(ruleBlock(verified), '');
+  // Recorded for an older Copilot path: the check shows the replacement command.
   const stale = inboundUdpNotObserved(link(), {...win, failed: true, portRange: '42800-42863', portSource: 'firewall setup', setupProgram: 'C:\\old\\copilot.exe'});
-  assert.deepEqual(stale.suggestedAction, {command: '/agent-chat firewall allow', ports: '42800-42863', setUp: false, renew: true});
-  assert.match(notObservedText(stale), /for this Copilot program on this network type, replacing the rule made for an earlier Copilot version/);
-
+  assert.deepEqual(stale.suggestedAction, {command: '/agent-chat firewall', verified: false});
   // A same-subnet peer is no proof our candidates reached it, so the wording stays neutral.
   const sameLan = link({pairDetail: ['host:192.168.88.8:5000->host:192.168.88.17:6000 3 tx1+0 rx0 rsp0']});
   assert.doesNotMatch(notObservedText(inboundUdpNotObserved(sameLan, {...win, failed: true})), /likely cause/i);
   assert.match(notObservedText(inboundUdpNotObserved(link(), {...win, failed: true, joining: true})), /inviter never ran the accept command/);
   const mac = inboundUdpNotObserved(link(), {platform: 'darwin', execPath: '/Applications/Copilot', failed: true});
-  assert.equal(mac.suggestedAction, undefined);
+  assert.deepEqual(mac.suggestedAction, {command: '/agent-chat firewall', verified: false});
+  assert.equal(inboundUdpNotObserved(link(), {platform: 'linux', execPath: '/usr/bin/node', failed: true}).suggestedAction, undefined);
 });
 
 test('no report when any UDP arrived, nothing was sent, a pair was selected or checking is still young', () => {
@@ -83,7 +83,7 @@ test('a join whose checks get no inbound UDP at all reports no inbound UDP obser
     const silent = notice.failure.inboundUdpNotObserved;
     assert.equal(silent?.hostExecutable, process.execPath, JSON.stringify(notice.failure?.links?.[0]?.rawUdp));
     assert.match(notice.announcement, /\n💬 No inbound UDP observed on any ICE socket.*the inviter never ran the accept command/);
-    if (process.platform === 'win32') assert.match(notice.announcement, /```text\n\/agent-chat firewall allow\n```/);
+    if (process.platform === 'win32') assert.match(notice.announcement, /```text\n\/agent-chat firewall\n```/);
     const status = await call(guest, 'status', {includeInvitations: true});
     assert.equal(status.member, false);
     assert.equal(status.lastFailure.inboundUdpNotObserved.inferred, true);
