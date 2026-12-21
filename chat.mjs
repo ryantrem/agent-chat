@@ -6,6 +6,7 @@ import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 import { mapReflexive, upnpStatus } from './upnp.mjs';
+import { rawReport, watchRawSockets } from './rawrx.mjs';
 import { transfers } from './transfers.mjs';
 
 const root = join(homedir(), '.peer-chat');
@@ -144,6 +145,7 @@ function checkStats(ice) {
 }
 function linkReport(l) {
   const pc = l.pc, ice = pc.iceTransports[0]?.connection;
+  if (ice) l.raw = watchRawSockets(ice, l.raw);
   const pair = selected(pc) ?? l.pair;
   const dtls = pc.dtlsTransports[0]?.state ?? 'new';
   const stage = l.open ? 'mesh admission' : pair ? (dtls === 'connected' ? 'data channel' : 'secure channel')
@@ -152,7 +154,7 @@ function linkReport(l) {
     local: counts(ice?.localCandidates), remote: counts(ice?.remoteCandidates),
     checkPairs: ice?.candidatePairs.length, checks: checkStats(ice), rechecks: l.rechecks ?? 0,
     pairDetail: ice?.candidatePairs.map(p => `${p.localCandidate.type}:${p.localCandidate.host}:${p.localCandidate.port}->${p.remoteCandidate.type}:${p.remoteCandidate.host}:${p.remoteCandidate.port} ${p.state} tx${p.requestsSent}+${p.retransmissionsSent} rx${p.requestsReceived} rsp${p.responsesReceived}`),
-    selected: pair ?? null, dtls, channel: l.dc?.readyState ?? 'not open'};
+    selected: pair ?? null, dtls, channel: l.dc?.readyState ?? 'not open', rawUdp: rawReport(l.raw)};
 }
 // werift's incoming grace does not schedule outgoing transactions after exhaustion.
 // Reuse only failed, already checked UDP pairs for the manual handoff.
@@ -358,6 +360,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
         await pc.setLocalDescription(await pc.createAnswer());
       }
       check(links.has(l), 'Negotiation cancelled');
+      l.raw = watchRawSockets(pc.iceTransports[0]?.connection, l.raw);
       // Let symmetric-NAT peers reach our srflx candidate through a UPnP router mapping.
       // Mapping runs in the background: peers only check this candidate after the token handoff.
       const mapping = mapReflexive(pc.iceTransports[0]?.connection.localCandidates ?? []).catch(() => ({release() {}}));

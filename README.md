@@ -424,6 +424,15 @@ leaving or reloading. Compare `connection` (active) or `lastFailure` (one
 in-memory snapshot, even after automatic teardown; cleared by successful
 admission or explicit leave). No extra traffic or telemetry is needed.
 
+Each link report also includes `rawUdp`, one entry per ICE UDP socket:
+`rawRx` counts every datagram the socket received before any STUN or DTLS
+parsing, `rawRxUnknownSource` counts those from addresses that are not a
+known remote candidate or the selected pair, and `recentUnknown` lists the
+last five such sources with timestamps. Its `checkSummary` ends with the
+totals. If the peer's checks are sent but `rawRx` stays at zero, the packets
+are dropped before reaching this process (for example by a router or the OS
+firewall). Counting does not change delivery.
+
 - **Invitation expired** means no timely acceptance. **Post-accept timeout**
   means the inviter's separate 45-second budget ran out. It includes roster
   votes, the direct link, all introductions and readiness. Existing members

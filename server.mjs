@@ -96,7 +96,8 @@ function summarizeChecks(report) {
   for (const link of report?.links ?? []) {
     const c = link.checks;
     if (!c) continue;
-    link.checkSummary = `ICE sent/received: requests ${c.requestsSent}/${c.requestsReceived} (+${c.retransmissionsSent} sent retries), responses ${c.responsesSent}/${c.responsesReceived}; rechecks ${link.rechecks}; pairs succeeded/nominated ${c.succeeded}/${c.nominated}.`;
+    link.checkSummary = `ICE sent/received: requests ${c.requestsSent}/${c.requestsReceived} (+${c.retransmissionsSent} sent retries), responses ${c.responsesSent}/${c.responsesReceived}; rechecks ${link.rechecks}; pairs succeeded/nominated ${c.succeeded}/${c.nominated}.` +
+      (link.rawUdp?.length ? ` Raw UDP received ${link.rawUdp.reduce((n, s) => n + s.rawRx, 0)} (${link.rawUdp.reduce((n, s) => n + s.rawRxUnknownSource, 0)} from unknown sources) on ${link.rawUdp.length} sockets.` : '');
   }
 }
 const joinCommand = offer => `/agent-chat join <your-display-name> ${offer}`;
