@@ -193,6 +193,12 @@ remains on the clipboard. Never use a separate clipboard tool.
   For a stalled link, also report `upnp`: its state, gateway interface or the
   interfaces searched, each port's result and error code, and any ignored
   replies with their reason.
+  If `connection` or `lastFailure` has `inboundUdpBlocked`, relay its
+  `diagnosis` to the user: no inbound UDP reached Agent Chat and a local
+  firewall is likely blocking the host program `hostExecutable`. Show
+  `suggestedCommand` unchanged in a powershell code block for the user to run
+  in an elevated PowerShell if they choose. Never run it or change firewall
+  settings yourself.
 For each `Member left` event show its `announcement` exactly once:
 “💬 <participant> left the chat”. Never infer a departure from a dropped link,
 failed admission or pending join. Do not add commands to a departure notice.

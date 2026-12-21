@@ -433,6 +433,25 @@ totals. If the peer's checks are sent but `rawRx` stays at zero, the packets
 are dropped before reaching this process (for example by a router or the OS
 firewall). Counting does not change delivery.
 
+**Firewall diagnosis.** When a join or admission fails, or ICE checks have run
+for 15 seconds without a selected pair, and local checks were sent but `rawRx`
+is zero on every ICE socket, `peer_status` and the failure notice add
+`inboundUdpBlocked`: no inbound UDP reached Agent Chat, and a local firewall
+(on Windows, Windows Defender Firewall) is likely blocking inbound UDP for the
+host process. It names that executable (`hostExecutable`, the Copilot runtime
+that runs Agent Chat) and, on Windows, the network profiles and a suggested
+command for the user to run in an elevated PowerShell:
+
+```powershell
+New-NetFirewallRule -DisplayName 'Agent Chat (Copilot) UDP' -Direction Inbound -Action Allow -Protocol UDP -Program '<hostExecutable>' -Profile Private,Public
+```
+
+On a trusted home network you can instead mark the network Private and use
+`-Profile Private`. The path is versioned, so a Copilot update may need a new
+rule. Agent Chat never changes firewall settings. A peer behind symmetric NAT
+(for example a cloud VM) can only reach a host whose firewall admits
+unsolicited inbound UDP.
+
 - **Invitation expired** means no timely acceptance. **Post-accept timeout**
   means the inviter's separate 45-second budget ran out. It includes roster
   votes, the direct link, all introductions and readiness. Existing members
