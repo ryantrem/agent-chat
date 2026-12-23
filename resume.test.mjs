@@ -21,8 +21,9 @@ export async function joinSession({tools}) {
   process.stdin.setEncoding('utf8').on('data', chunk => {
     buffer += chunk;
     for (let i; (i = buffer.indexOf('\\n')) >= 0;) {
-      const {id, name, args} = JSON.parse(buffer.slice(0, i));
+      const {id, name, args, hangNext} = JSON.parse(buffer.slice(0, i));
       buffer = buffer.slice(i + 1);
+      if (hangNext) { globalThis.hangNext = true; continue; }
       defs.get(name).handler(args).then(result => emit({id, result}));
     }
   });
@@ -31,8 +32,8 @@ export async function joinSession({tools}) {
     async send(message) {
       if (process.env.FAKE_SEND === 'fail') throw Error('Pending response rejected since connection got disposed');
       if (process.env.FAKE_SEND === 'hang') return new Promise(() => {});
-      // The first send never settles, as seen in the app when an immediate send raced the end of a turn.
-      if (process.env.FAKE_SEND === 'hang-first' && !globalThis.hungOnce) { globalThis.hungOnce = true; emit({sendHung: message}); return new Promise(() => {}); }
+      // On request, the next send never settles (a suspected app behavior, not confirmed).
+      if (globalThis.hangNext) { globalThis.hangNext = false; emit({sendHung: message}); return new Promise(() => {}); }
       emit({send: message});
       return 'message';
     },
@@ -221,21 +222,24 @@ test('the adapter starts its server without node on PATH', {timeout: 60000}, asy
   }
 });
 
+// Reproduces the reported 3-way timeline: Guest A's join is drained, then a message round trip. Guest B is
+// admitted, leaving its join event unread. Then the host broadcasts and both guests reply at once. Each stage
+// is checked separately: reply sent, received into the host inbox, desktop wake, drain.
 // Windows only: invite copies to the clipboard, which this test disables by pointing SystemRoot elsewhere.
-test('a wake send that never settles does not block later wakes', {timeout: 90000, skip: process.platform !== 'win32'}, async () => {
-  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-stuckwake-')));
+async function threeWay({hangJoinWake}) {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-3way-')));
   const id = '0bb00000-0000-4000-8000-000000000004';
   const root = join(home, '.copilot', 'session-state', id);
   const env = {...process.env, HOME: home, USERPROFILE: home, FAKE_ROOT: root, FAKE_SESSION_ID: id,
-    AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '', FAKE_SEND: 'hang-first',
+    AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
     AGENT_CHAT_WAKE_TIMEOUT_MS: '1000', AGENT_CHAT_WAKE_RECHECK_MS: '600000'};
-  const hostEnv = {...env, SystemRoot: join(home, 'no-windows')};
-  let child, peer;
+  let child;
+  const guests = [];
   try {
     await mkdir(root, {recursive: true});
     const code = join(home, 'bundle');
     await bundle(code);
-    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: hostEnv, stdio: ['pipe', 'pipe', 'inherit']});
+    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'inherit']});
     const sends = [], hung = [], replies = new Map();
     let next = 0;
     createInterface({input: child.stdout}).on('line', line => {
@@ -252,31 +256,70 @@ test('a wake send that never settles does not block later wakes', {timeout: 9000
       assert.equal(result.resultType, 'success', result.textResultForLlm);
       return JSON.parse(result.textResultForLlm);
     };
-    peer = new Client({name: 'stuck wake peer', version: '1'});
-    await peer.connect(new StdioClientTransport({command: process.execPath,
-      args: [fileURLToPath(new URL('./server.mjs', import.meta.url))], env}));
-    const guest = async (action, args = {}) => {
-      const r = await peer.callTool({name: 'agent_chat_' + action, arguments: args});
-      if (r.isError) throw Error(r.content[0].text);
-      return JSON.parse(r.content[0].text);
+    const guest = async name => {
+      const client = new Client({name, version: '1'});
+      await client.connect(new StdioClientTransport({command: process.execPath,
+        args: [fileURLToPath(new URL('./server.mjs', import.meta.url))], env}));
+      guests.push(client);
+      return async (action, args = {}) => {
+        const r = await client.callTool({name: 'agent_chat_' + action, arguments: args});
+        if (r.isError) throw Error(r.content[0].text);
+        return JSON.parse(r.content[0].text);
+      };
     };
-    const until = async (ok, what) => { for (const end = Date.now() + 30000; !ok(); await sleep(100)) assert.ok(Date.now() < end, what); };
+    const until = async (ok, what, ms = 30000) => {
+      for (const end = Date.now() + ms; !(await ok()); await sleep(100)) assert.ok(Date.now() < end, what);
+    };
+    const token = command => command.trim().split(/\s+/).pop();
+    const admit = async (call, name) => {
+      const {command} = await host('agent_chat_invite');
+      const {command: answer} = await call('join', {name, permission: 'full', offer: token(command)});
+      await host('agent_chat_accept', {answer: token(answer)});
+      await until(async () => (await call('status')).member, `${name} admitted`);
+    };
+    const drain = async () => {
+      const events = [];
+      for (let r; !r || r.remaining; ) { r = await host('agent_chat_read'); events.push(...r.events); }
+      return events;
+    };
 
     await host('agent_chat_create', {name: 'Host', permission: 'full'});
-    const {command} = await host('agent_chat_invite');
-    const {command: answer} = await guest('join', {name: 'Guest', permission: 'full', offer: command.trim().split(/\s+/).pop()});
-    await host('agent_chat_accept', {answer: answer.trim().split(/\s+/).pop()});
-    // The join event's wake is the one that never settles.
-    await until(() => hung.length === 1, 'first wake send hangs');
-    assert.equal(hung[0].mode, 'immediate');
-    const before = sends.length;
-    await guest('send', {text: 'reply after the stuck wake'});
-    await until(() => sends.length > before, 'a later message still wakes the chat');
-    const read = await host('agent_chat_read');
-    assert.ok(read.events.some(e => e.text === 'reply after the stuck wake'));
+    const a = await guest('Guest A');
+    await admit(a, 'Guest A');
+    await until(() => sends.length >= 1, 'wake for Guest A joining');
+    await drain();
+    await host('agent_chat_send', {text: 'hello A'});
+    await a('send', {to: 'Host', text: 'hi from A'});
+    const firstRound = sends.length;
+    await until(() => sends.length > firstRound, 'wake for the first reply');
+    assert.ok((await drain()).some(e => e.text === 'hi from A'));
+
+    // Minutes passed here in the report; let the first round's wakes settle past the 5 s wake rate limit.
+    await sleep(6000);
+    if (hangJoinWake) child.stdin.write(JSON.stringify({hangNext: true}) + '\n');
+    const b = await guest('Guest B');
+    const beforeJoin = sends.length + hung.length;
+    await admit(b, 'Guest B');
+    await until(() => sends.length + hung.length > beforeJoin, 'a wake is attempted for Guest B joining');
+    if (hangJoinWake) await until(() => hung.length === 1, 'the join wake is the stuck one');
+    const pending = (await host('agent_chat_status')).unread;
+    assert.ok(pending >= 1, 'the membership event is still unread before the broadcast');
+
+    const beforeReplies = sends.length;
+    const {queuedTo} = await host('agent_chat_send', {to: '@everyone', text: 'hello everyone'});
+    assert.deepEqual([...queuedTo].sort(), ['Guest A', 'Guest B']);
+    // Both replies arrive right around the host's send turn.
+    await Promise.all([a('send', {to: 'Host', text: 'reply from A'}), b('send', {to: 'Host', text: 'reply from B'})]);
+    await until(async () => (await host('agent_chat_status')).unread >= pending + 2, 'both replies reach the host inbox');
+    await until(() => sends.length > beforeReplies, 'the replies wake the host chat');
+    const texts = (await drain()).map(e => e.text);
+    assert.ok(texts.includes('reply from A') && texts.includes('reply from B'), JSON.stringify(texts));
   } finally {
-    await peer?.close().catch(() => {});
+    await Promise.all(guests.map(g => g.close().catch(() => {})));
     if (child) { child.kill(); await once(child, 'exit'); }
     await rm(home, {recursive: true, force: true}).catch(() => {});
   }
-});
+}
+const win = {timeout: 120000, skip: process.platform !== 'win32'};
+test('3-way: both replies to a broadcast wake the host while a join event is unread', win, () => threeWay({hangJoinWake: false}));
+test('3-way: a join wake that never settles does not block the replies’ wake', win, () => threeWay({hangJoinWake: true}));

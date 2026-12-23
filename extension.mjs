@@ -133,7 +133,7 @@ function configure(client) {
   client.setRequestHandler(ElicitRequestSchema, elicit);
   client.setNotificationHandler(LoggingMessageNotificationSchema, inboxNotification);
 }
-// Every wake step is bounded: the app was seen never settling an immediate send issued as a turn ended, and
+// Every wake step is bounded: if the app never settles a wake send (suspected in a 3-way chat, not confirmed),
 // one stuck wake would otherwise block all later ones. A send that settles late only adds a harmless empty read.
 const WAKE_STEP_MS = Number(process.env.AGENT_CHAT_WAKE_TIMEOUT_MS ?? 15000);
 // While events stay unread, wake again this often in case a wake was lost.
