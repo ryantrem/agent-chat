@@ -116,7 +116,7 @@ Use `npm run demo -- --multiple` to also exercise status with multiple
 offers, out-of-order responses, overlapping accepts and targeted cancellation.
 No Copilot settings needed.
 
-Run `node --test waiting.test.mjs owner.test.mjs` for wait-mode transitions and
+Run `node --test waiting.test.mjs owner.test.mjs` for keep-alive transitions and
 an isolated LAN test of owner reattachment, offline inbox delivery and cleanup.
 
 ### Desktop with event-driven wake (recommended, experimental)
@@ -140,15 +140,19 @@ worker threads, filesystem and UDP access must be allowed by app policy.
 The app supplies `@microsoft/copilot-sdk/extension`; don't run extension.mjs by hand.
 Remove the installed folder and reload to uninstall.
 
-### Waiting and reconnecting
+### Keep-alive and reconnecting
 
-`wait-one` starts a Copilot-tracked listener until the next incoming text from
-a peer. `wait-all` keeps listening across user turns and incoming texts, until
-`stop-waiting` or `leave`. Files and roster events still wake Agent Chat but do
-not end `wait-one`. `stop-waiting` leaves the room intact. Check `status` for
-the current mode. Waiting targets idle runtime shutdown, not app exit, Stop,
-network loss, or machine sleep. It requires a runtime with client-owned
-background tasks.
+Keep-alive is on by default: after `/agent-chat create`, or once a join is
+admitted, Agent Chat holds a Copilot-tracked background task so the chat is not
+shut down when idle and incoming messages wake it right away. It stays on
+across user turns and incoming messages until `leave`.
+`/agent-chat keep-alive off` releases it without leaving the room (Copilot may
+then shut the idle chat down); `/agent-chat keep-alive` turns it back on. The
+next create or join starts with keep-alive on again. `status` shows
+**Keep-alive: On/Off**. Keep-alive only prevents idle runtime shutdown; quitting
+the app, Stop, network loss or machine sleep still end availability. It requires
+a runtime with client-owned background tasks; otherwise status reports the
+error and the room works without it.
 
 To keep a direct connection and its bounded inbox even when the Copilot runtime
 stops, opt in **before creating or joining a room**. The owner is the only part
@@ -212,9 +216,8 @@ Remove the personal skill file separately to uninstall.
 /agent-chat file @"🟢 Bob" "C:\Users\Alice\Downloads\step1-report.html"
 /agent-chat file @bob @mac5 "/Users/Alice/My Report.txt"
 /agent-chat file @everyone "/home/alice/example.txt"
-/agent-chat wait-one
-/agent-chat wait-all
-/agent-chat stop-waiting
+/agent-chat keep-alive
+/agent-chat keep-alive off
 /agent-chat status
 /agent-chat permission read
 /agent-chat firewall

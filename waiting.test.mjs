@@ -15,26 +15,17 @@ function harness(update) {
   return {calls, waiting};
 }
 
-test('one ends on the first text; concurrent notifications do not finish it twice', async () => {
+test('on reuses one task; off is idempotent', async () => {
   const {calls, waiting} = harness();
-  await waiting.set('one', () => true);
-  await Promise.all([waiting.textArrived(), waiting.textArrived()]);
-  assert.deepEqual(waiting.status(), {mode: 'off'});
-  assert.deepEqual(calls.slice(1), [{id: 'task-1', sequence: 1, update: {kind: 'completed'}}]);
-});
-
-test('all survives texts; mode changes reuse the existing task; stop is idempotent', async () => {
-  const {calls, waiting} = harness();
-  await waiting.set('one', () => true);
-  await waiting.set('all', () => true);
-  await waiting.set('all', () => true);
-  await waiting.textArrived();
-  await waiting.textArrived();
-  assert.deepEqual(waiting.status(), {mode: 'all'});
+  await waiting.set('on', () => true);
+  await waiting.set('on', () => true);
+  assert.deepEqual(waiting.status(), {mode: 'on'});
   await waiting.set('off');
   await waiting.set('off');
   assert.equal(calls.length, 2);
+  assert.equal(calls[0].displayName, 'Agent Chat keep-alive');
   assert.equal(calls[1].update.kind, 'cancelled');
+  assert.deepEqual(waiting.status(), {mode: 'off'});
 });
 
 test('a failed release remains visible and can be retried', async () => {
@@ -43,11 +34,11 @@ test('a failed release remains visible and can be retried', async () => {
     if (first) { first = false; throw Error('Host unavailable'); }
     return {task: {status: 'cancelled'}};
   });
-  await assert.rejects(waiting.set('one', () => false), /Join or create/);
-  await waiting.set('all', () => true);
+  await assert.rejects(waiting.set('on', () => false), /Join or create/);
+  await waiting.set('on', () => true);
   await assert.rejects(waiting.set('off'), /Could not release/);
-  assert.equal(waiting.status().mode, 'all');
-  assert.match(waiting.status().error, /Retry stop-waiting/);
+  assert.equal(waiting.status().mode, 'on');
+  assert.match(waiting.status().error, /keep-alive off/);
   await waiting.set('off');
   assert.deepEqual(waiting.status(), {mode: 'off'});
 });

@@ -99,7 +99,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
       const status = await r.call('peer_status');
       assert.equal(status.member, false);
       assert.equal(status.previousRoomLost.name, 'MSDevBox1');
-      assert.match(status.nextStep, /\/agent-chat join MSDevBox1 <invitation-code>/);
+      assert.match(status.nextStep, /\/agent-chat join MSDevBox1 <chat\|read\|full> <invitation-code>/);
     }
 
     const [active, ...idle] = resumed;
