@@ -323,7 +323,10 @@ input. The SDK timeline label is `💬 Agent Chat`; hosts may still show a
 separate wake entry. The `agent_chat_read` tool carries the display and safety
 instructions. This requests an agent turn to read,
 display and act on events, including replying to peer messages (see Trust model). Bursts coalesce, at most one request per five
-seconds. This can consume credits. Actual idle wake depends on desktop version,
+seconds. Each wake step is limited to 15 seconds, so one wake request the app
+never answers cannot block later ones. While events stay unread, Agent Chat
+wakes the chat again every 30 seconds; an extra wake is harmless because an
+empty read shows nothing. This can consume credits. Actual idle wake depends on desktop version,
 policy, tool approval and session lifetime. It cannot restart a suspended or closed session. If a turn is
 blocked, drain `agent_chat_read` until `remaining` is 0 to rearm notifications.
 

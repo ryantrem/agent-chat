@@ -8,6 +8,9 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 // Runs the real extension against a stand-in for the desktop SDK to simulate shutdown and resume.
 const fakeSdk = `
@@ -28,6 +31,8 @@ export async function joinSession({tools}) {
     async send(message) {
       if (process.env.FAKE_SEND === 'fail') throw Error('Pending response rejected since connection got disposed');
       if (process.env.FAKE_SEND === 'hang') return new Promise(() => {});
+      // The first send never settles, as seen in the app when an immediate send raced the end of a turn.
+      if (process.env.FAKE_SEND === 'hang-first' && !globalThis.hungOnce) { globalThis.hungOnce = true; emit({sendHung: message}); return new Promise(() => {}); }
       emit({send: message});
       return 'message';
     },
@@ -211,6 +216,66 @@ test('the adapter starts its server without node on PATH', {timeout: 60000}, asy
     assert.equal(status.member, true);
     assert.equal(status.name, 'No PATH');
   } finally {
+    if (child) { child.kill(); await once(child, 'exit'); }
+    await rm(home, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
+// Windows only: invite copies to the clipboard, which this test disables by pointing SystemRoot elsewhere.
+test('a wake send that never settles does not block later wakes', {timeout: 90000, skip: process.platform !== 'win32'}, async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-stuckwake-')));
+  const id = '0bb00000-0000-4000-8000-000000000004';
+  const root = join(home, '.copilot', 'session-state', id);
+  const env = {...process.env, HOME: home, USERPROFILE: home, FAKE_ROOT: root, FAKE_SESSION_ID: id,
+    AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '', FAKE_SEND: 'hang-first',
+    AGENT_CHAT_WAKE_TIMEOUT_MS: '1000', AGENT_CHAT_WAKE_RECHECK_MS: '600000'};
+  const hostEnv = {...env, SystemRoot: join(home, 'no-windows')};
+  let child, peer;
+  try {
+    await mkdir(root, {recursive: true});
+    const code = join(home, 'bundle');
+    await bundle(code);
+    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: hostEnv, stdio: ['pipe', 'pipe', 'inherit']});
+    const sends = [], hung = [], replies = new Map();
+    let next = 0;
+    createInterface({input: child.stdout}).on('line', line => {
+      const value = JSON.parse(line);
+      if (value.send) sends.push(value.send);
+      else if (value.sendHung) hung.push(value.sendHung);
+      else replies.get(value.id)?.(value.result);
+    });
+    const host = async (name, args = {}) => {
+      const n = ++next;
+      const reply = new Promise(resolve => replies.set(n, resolve));
+      child.stdin.write(JSON.stringify({id: n, name, args}) + '\n');
+      const result = await reply;
+      assert.equal(result.resultType, 'success', result.textResultForLlm);
+      return JSON.parse(result.textResultForLlm);
+    };
+    peer = new Client({name: 'stuck wake peer', version: '1'});
+    await peer.connect(new StdioClientTransport({command: process.execPath,
+      args: [fileURLToPath(new URL('./server.mjs', import.meta.url))], env}));
+    const guest = async (action, args = {}) => {
+      const r = await peer.callTool({name: 'agent_chat_' + action, arguments: args});
+      if (r.isError) throw Error(r.content[0].text);
+      return JSON.parse(r.content[0].text);
+    };
+    const until = async (ok, what) => { for (const end = Date.now() + 30000; !ok(); await sleep(100)) assert.ok(Date.now() < end, what); };
+
+    await host('agent_chat_create', {name: 'Host', permission: 'full'});
+    const {command} = await host('agent_chat_invite');
+    const {command: answer} = await guest('join', {name: 'Guest', permission: 'full', offer: command.trim().split(/\s+/).pop()});
+    await host('agent_chat_accept', {answer: answer.trim().split(/\s+/).pop()});
+    // The join event's wake is the one that never settles.
+    await until(() => hung.length === 1, 'first wake send hangs');
+    assert.equal(hung[0].mode, 'immediate');
+    const before = sends.length;
+    await guest('send', {text: 'reply after the stuck wake'});
+    await until(() => sends.length > before, 'a later message still wakes the chat');
+    const read = await host('agent_chat_read');
+    assert.ok(read.events.some(e => e.text === 'reply after the stuck wake'));
+  } finally {
+    await peer?.close().catch(() => {});
     if (child) { child.kill(); await once(child, 'exit'); }
     await rm(home, {recursive: true, force: true}).catch(() => {});
   }
