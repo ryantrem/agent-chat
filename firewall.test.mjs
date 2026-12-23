@@ -73,11 +73,11 @@ test('a join whose checks get no inbound UDP at all reports no inbound UDP obser
   };
   const host = await open(), guest = await open();
   try {
-    await call(host, 'create', {name: 'Host'});
+    await call(host, 'create', {name: 'Host', permission: 'full'});
     const {offer} = await call(host, 'invite');
     // The inviter's process exits, so nothing ever answers the guest's checks, as if packets were dropped.
     await host.close();
-    await call(guest, 'join', {name: 'Guest', offer});
+    await call(guest, 'join', {name: 'Guest', offer, permission: 'full'});
     let notice;
     for (const end = Date.now() + 60000; !notice && Date.now() < end; await sleep(300))
       notice = (await call(guest, 'read')).events.find(e => /^💬 Join (timed out|failed)/.test(e.announcement ?? ''));

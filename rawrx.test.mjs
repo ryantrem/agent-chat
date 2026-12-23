@@ -83,9 +83,9 @@ test('connected peers keep reporting raw UDP counts in status', {timeout: 120000
   };
   try {
     const host = await open(), guest = await open();
-    await call(host, 'create', {name: 'Host'});
+    await call(host, 'create', {name: 'Host', permission: 'full'});
     const {offer} = await call(host, 'invite');
-    const {answer} = await call(guest, 'join', {name: 'Guest', offer});
+    const {answer} = await call(guest, 'join', {name: 'Guest', offer, permission: 'full'});
     await call(host, 'accept', {answer});
     const connected = async c => (await call(c, 'status')).peers.some(p => p.member && p.direct);
     for (const end = Date.now() + 60000; !(await connected(host) && await connected(guest)); await sleep(200))

@@ -86,7 +86,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     const settle = () => sleep(1500);
 
     const first = start();
-    await first.call('peer_create', {name: 'MSDevBox1'});
+    await first.call('peer_create', {name: 'MSDevBox1', permission: 'full'});
     await first.kill();
     const resumed = [start(), start(), start()];
     await settle();
@@ -104,7 +104,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
 
     const [active, ...idle] = resumed;
     await Promise.all(idle.map(r => r.kill()));
-    await active.call('peer_create', {name: 'MSDevBox1'});
+    await active.call('peer_create', {name: 'MSDevBox1', permission: 'full'});
     assert.equal((await active.call('peer_status')).previousRoomLost, undefined);
     await active.kill();
 
@@ -119,7 +119,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     assert.deepEqual(disposed.sends, []);
     assert.equal(survivor.sends.length, 1, 'the survivor reports the loss after a failed send');
     await disposed.kill();
-    await survivor.call('peer_create', {name: 'MSDevBox1'});
+    await survivor.call('peer_create', {name: 'MSDevBox1', permission: 'full'});
     await survivor.kill();
 
     // An instance killed while its send is pending must not hold the notice forever.
@@ -135,7 +135,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     assert.deepEqual(again.sends, [], 'no repeat after delivery');
     await again.kill();
     const active2 = later;
-    await active2.call('peer_create', {name: 'MSDevBox1'});
+    await active2.call('peer_create', {name: 'MSDevBox1', permission: 'full'});
     await active2.call('peer_leave');
     await active2.kill();
     const afterLeave = start();
@@ -146,7 +146,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
 
     // An older pending notice is superseded when the chat is in a room again before it is sent.
     const rejoined = start({AGENT_CHAT_NOTICE_GRACE_MS: '1500'});
-    await rejoined.call('peer_create', {name: 'MSDevBox1'});
+    await rejoined.call('peer_create', {name: 'MSDevBox1', permission: 'full'});
     await writeFile(join(root, 'agent-chat-membership-lost-v1.json'), JSON.stringify({name: 'Old room', others: []}));
     await sleep(2500);
     assert.deepEqual(rejoined.sends, [], 'no stale notice while the chat is in a room');
@@ -160,7 +160,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     const [ready] = await once(owner.stdout, 'data');
     assert.match(String(ready), /owner ready/);
     const withOwner = start();
-    await withOwner.call('peer_create', {name: 'MSDevBox1'});
+    await withOwner.call('peer_create', {name: 'MSDevBox1', permission: 'full'});
     await withOwner.kill();
     const reattached = start();
     await settle();
@@ -205,7 +205,7 @@ test('the adapter starts its server without node on PATH', {timeout: 60000}, asy
       child.stdin.write(JSON.stringify({id: n, name, args}) + '\n');
       return reply;
     };
-    const created = await call(1, 'peer_create', {name: 'No PATH'});
+    const created = await call(1, 'peer_create', {name: 'No PATH', permission: 'full'});
     assert.equal(created.resultType, 'success', created.textResultForLlm);
     const status = JSON.parse((await call(2, 'peer_status')).textResultForLlm);
     assert.equal(status.member, true);

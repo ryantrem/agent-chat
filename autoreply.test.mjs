@@ -50,9 +50,9 @@ test('received text says whether it was sent to everyone', {timeout: 120000}, as
   }
   try {
     const a = await peer(), b = await peer();
-    await call(a, 'create', {name: 'A'});
+    await call(a, 'create', {name: 'A', permission: 'full'});
     const {offer} = await call(a, 'invite');
-    const {answer} = await call(b, 'join', {name: 'B', offer});
+    const {answer} = await call(b, 'join', {name: 'B', offer, permission: 'full'});
     await call(a, 'accept', {answer});
     for (let end = Date.now() + 60000; !(await call(a, 'status')).peers.some(p => p.member && p.direct); await sleep(200))
       assert.ok(Date.now() < end, 'Timed out connecting');
@@ -63,7 +63,7 @@ test('received text says whether it was sent to everyone', {timeout: 120000}, as
     for (let end = Date.now() + 30000; texts.length < 3; await sleep(200)) {
       assert.ok(Date.now() < end, 'Timed out reading');
       const read = await call(b, 'read');
-      assert.match(read.warning, /reply with peer_send/);
+      assert.match(read.peerMessageRules, /^Permission level full: .*Reply to the sender with peer_send/);
       texts.push(...read.events.filter(e => typeof e.text === 'string'));
     }
     assert.deepEqual(texts.map(e => [e.text, e.toEveryone === true]),

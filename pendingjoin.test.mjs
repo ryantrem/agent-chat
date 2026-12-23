@@ -44,11 +44,11 @@ test('an unadmitted join reports failure, is not membership and can be retried w
   }, `${pattern}; got ${JSON.stringify(p.events.map(e => e.announcement ?? e.status))}`, 60000, p);
   try {
     const host = await peer(), guest = await peer();
-    await call(host, 'create', {name: 'Host'});
+    await call(host, 'create', {name: 'Host', permission: 'full'});
 
     // Unaccepted join times out: the guest is told it did not join, and the inviter that the invitation expired.
     const first = await call(host, 'invite');
-    const pending = await call(guest, 'join', {name: 'Guest', offer: first.offer});
+    const pending = await call(guest, 'join', {name: 'Guest', offer: first.offer, permission: 'full'});
     assert.equal(pending.member, false);
     const waiting = await call(guest, 'status', {includeInvitations: true});
     assert.equal(waiting.member, false);
@@ -67,9 +67,9 @@ test('an unadmitted join reports failure, is not membership and can be retried w
 
     // A still-pending join is replaced by a fresh join without leave, and the fresh one is admitted.
     const stale = await call(host, 'invite');
-    await call(guest, 'join', {name: 'Guest', offer: stale.offer});
+    await call(guest, 'join', {name: 'Guest', offer: stale.offer, permission: 'full'});
     const fresh = await call(host, 'invite');
-    const retry = await call(guest, 'join', {name: 'Guest', offer: fresh.offer});
+    const retry = await call(guest, 'join', {name: 'Guest', offer: fresh.offer, permission: 'full'});
     assert.equal(retry.replacedPendingJoin, 'Host');
     await call(host, 'accept', {answer: retry.answer});
     await until(async () => (await call(guest, 'status')).member, 'retry admission');
@@ -79,9 +79,9 @@ test('an unadmitted join reports failure, is not membership and can be retried w
 
     // A real member still cannot join another chat.
     const other = await peer();
-    await call(other, 'create', {name: 'Other'});
+    await call(other, 'create', {name: 'Other', permission: 'full'});
     const elsewhere = await call(other, 'invite');
-    await assert.rejects(call(guest, 'join', {name: 'Guest', offer: elsewhere.offer}), /^Error: You are already in a chat\. Run `\/agent-chat leave` first/);
+    await assert.rejects(call(guest, 'join', {name: 'Guest', offer: elsewhere.offer, permission: 'full'}), /^Error: You are already in a chat\. Run `\/agent-chat leave` first/);
     assert.equal((await call(guest, 'status')).member, true);
   } finally {
     await Promise.all(clients.map(c => c.close().catch(() => {})));

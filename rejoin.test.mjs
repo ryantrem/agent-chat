@@ -39,7 +39,7 @@ test('a dropped member can rejoin with the same name; a connected holder cannot'
   const direct = async p => (await call(p, 'status')).peers.filter(x => x.member && x.direct).map(x => x.name).sort();
   async function admit(inviter, guest, name, others) {
     const {offer} = await call(inviter, 'invite');
-    const {answer} = await call(guest, 'join', {name, offer});
+    const {answer} = await call(guest, 'join', {name, offer, permission: 'full'});
     await call(inviter, 'accept', {answer});
     await until(async () => (await call(guest, 'status')).member &&
       (await direct(guest)).length === others.length &&
@@ -47,14 +47,14 @@ test('a dropped member can rejoin with the same name; a connected holder cannot'
   }
   try {
     const mac = await peer(), other = await peer(), first = await peer();
-    await call(mac, 'create', {name: 'Mac'});
+    await call(mac, 'create', {name: 'Mac', permission: 'full'});
     await admit(mac, other, 'Other', [mac]);
     await admit(mac, first, 'MSDevBox1', [mac, other]);
 
     // While the original holder is connected, the name stays blocked.
     const impostor = await peer();
     const live = await call(mac, 'invite');
-    await assert.rejects(call(impostor, 'join', {name: 'msdevbox1', offer: live.offer}), /in use by a connected participant/);
+    await assert.rejects(call(impostor, 'join', {name: 'msdevbox1', offer: live.offer, permission: 'full'}), /in use by a connected participant/);
     await call(mac, 'cancel', {invitation: live.invitation});
 
     // Simulate an idle shutdown: the process dies without sending leave.
@@ -84,7 +84,7 @@ test('a dropped member can rejoin with the same name; a connected holder cannot'
 
     // The reclaimed name is now held again.
     const late = await call(mac, 'invite');
-    await assert.rejects(call(impostor, 'join', {name: 'MSDevBox1', offer: late.offer}), /in use by a connected participant/);
+    await assert.rejects(call(impostor, 'join', {name: 'MSDevBox1', offer: late.offer, permission: 'full'}), /in use by a connected participant/);
   } finally {
     await Promise.allSettled(clients.map(c => c.close()));
     await rm(home, {recursive: true, force: true});

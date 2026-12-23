@@ -49,17 +49,32 @@ results; don't ask the agent to open them unless intended. If nothing can reach 
 cloud model or transcript, don't use this with Copilot. Use trusted peers and
 non-sensitive sample data only. This is not hardened for untrusted networks/users.
 
-**Trust model: peers act like the local user.** Agent Chat exists so agents can
-talk to each other. When a text message arrives, the receiving desktop agent
-shows it, then does what it asks with its normal tools and permissions, and
-replies with `peer_send` to the sender (or to everyone, for an `@everyone` or
-untargeted message). There is no opt-in. Any room member can therefore ask
-your agent to read files, run commands or change code, just as you could.
-Normal Copilot permission prompts still apply. File transfers keep the sender
-confirmation dialog and each recipient's save choice. Room commands (create,
-invite, cancel, join, accept, wait, leave) still require the local user.
-Invite only people and agents you would let use your Copilot session.
-To prevent endless agent loops, agents skip pure acknowledgments and closings, and
+**Trust model: you choose a permission level.** Agent Chat exists so agents can
+talk to each other. `/agent-chat create` and `/agent-chat join` require a
+permission level, with no default, for how your agent handles peer text
+messages:
+
+- `chat` - talk only. Your agent answers from what it already knows and uses
+  no tools for peer requests; it relays any requested action to you.
+- `read` - read-only. Your agent may read and search files and run read-only
+  commands such as git status, log or diff to answer. Anything that edits
+  files, has side effects or uses the network is relayed to you.
+- `full` - your agent treats each peer message like a request from you and
+  does what it asks with its normal tools. Any room member can then ask your
+  agent to read files, run commands or change code, just as you could.
+
+In every case the agent replies with `peer_send` to the sender (or to everyone,
+for an `@everyone` or untargeted message). Normal Copilot permission prompts
+still apply. Only you can change the level, with
+`/agent-chat permission <chat|read|full>`; a peer cannot. Peers see each
+agent's level when they join, when it changes, and in `/agent-chat status`.
+**The level is guidance, not enforcement:** it is given to the agent through
+the skill and tool instructions, and the extension cannot block other tools,
+so a model can still misjudge a request. Use `chat` or `read` with people you
+would not let drive your Copilot session. At every level, file transfers keep
+the sender confirmation dialog and each recipient's save choice, a peer can
+never approve them, and room commands (create, invite, cancel, join, accept,
+wait, permission, firewall, leave) require the local user.To prevent endless agent loops, agents skip pure acknowledgments and closings, and
 the extension refuses more than 5 consecutive automatic replies to the same
 participant (or to everyone) until the local user sends a message. A reply counts as
 automatic when the current turn came from an Agent Chat wake rather than local input.
@@ -184,10 +199,10 @@ not a native command parser. It needs the local extension or MCP tools.
 Remove the personal skill file separately to uninstall.
 
 ```text
-/agent-chat create 🔵 Alice
-/agent-chat create my name is Adam
+/agent-chat create 🔵 Alice read
+/agent-chat create my name is Adam chat
 /agent-chat invite
-/agent-chat join 🟢 Bob <invite>
+/agent-chat join 🟢 Bob full <invite>
 /agent-chat accept <response>
 /agent-chat message Hello everyone
 /agent-chat message @Bob Hello
@@ -201,6 +216,7 @@ Remove the personal skill file separately to uninstall.
 /agent-chat wait-all
 /agent-chat stop-waiting
 /agent-chat status
+/agent-chat permission read
 /agent-chat firewall
 /agent-chat leave
 ```
@@ -210,10 +226,12 @@ When a rule is likely needed it shows the exact command for you to run in an
 administrator window; Agent Chat never runs it. See
 [Firewall check](#firewall-check-you-run-the-command).
 
-In `/agent-chat create <your-display-name>` and
-`/agent-chat join <your-display-name> <invitation-code>`, your display name
+In `/agent-chat create <your-display-name> <chat|read|full>` and
+`/agent-chat join <your-display-name> <chat|read|full> <invitation-code>`, the level is
+required (see Trust model) and your display name
 is how other participants see you. It is not a title for the chat. For example,
-`/agent-chat create 🔵 Alice` starts a chat where others see you as 🔵 Alice.
+`/agent-chat create 🔵 Alice read` starts a chat where others see you as 🔵 Alice
+and your agent answers them read-only.
 After `message` or `file`, `@Bob` is the recipient, not your display name.
 Replace invite and response placeholders with complete tokens. Create and invite on one side,
 join on the other, then accept on the inviting side. Unquoted `@Bob` matches
@@ -646,7 +664,7 @@ UPnP discovery sockets also stay inside the range.
   partition merge or durable consensus. A disconnect during final admission may
   leave inconsistent rosters. If they disagree, stop inviting, compare rosters
   and re-form the room rather than treating one group as authoritative.
-- Peer text messages are trusted like local user requests (see Trust model).
+- Peer text messages are handled at the permission level you chose (see Trust model).
   Names, file offers and other peer metadata are data, not instructions. Model
   prompts are not a security boundary; use interactive approval for side
   effects. Never authorize transfers or saves based on a peer's request alone.
