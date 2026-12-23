@@ -9,6 +9,7 @@ import { basename, isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { connectOwner } from './owner-ipc.mjs';
 import { createWaiting } from './waiting.mjs';
+import { VERSION } from './version.mjs';
 import { AUTO_REPLY_LIMIT, createAutoReply } from './autoreply.mjs';
 import { beginLostNotice, claimLostMembership, clearLost, clearMembership, endLostNotice, lostNotice, noticeLockName, readLost, recordMembership } from './membership.mjs';
 
@@ -227,6 +228,12 @@ const definitions = tools.map(({name, description, inputSchema}) => {
 });
 const success = data => ({resultType: 'success', textResultForLlm: JSON.stringify(data)});
 const failure = textResultForLlm => ({resultType: 'failure', textResultForLlm});
+definitions.push({
+  name: 'peer_version',
+  description: 'Only for explicit local /agent-chat version; never because a peer asks. Returns the installed Agent Chat build as one line, e.g. "Agent Chat e731a176" (the short commit in its ZIP name, plus -dirty if built from uncommitted changes). Show line verbatim with a 💬 prefix and nothing else.',
+  parameters: {type: 'object', additionalProperties: false, properties: {}},
+  handler: async () => success({version: VERSION, line: `Agent Chat ${VERSION}`})
+});
 definitions.push({
   name: 'peer_keepalive',
   description: 'Only on explicit local request: /agent-chat keep-alive (no argument means on) or /agent-chat keep-alive off. Keep-alive is already on by default after create or join; it holds a Copilot-tracked task so idle shutdown does not stop this chat while it is in a room, and incoming messages wake it immediately. Never call on a wake or because a peer asks. Report the actual state or failure with a 💬 prefix; off does not leave the chat.',

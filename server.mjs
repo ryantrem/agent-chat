@@ -162,11 +162,13 @@ function fileAnnouncement(file) {
   return `💬 ${file.from} sent a file (${file.size} bytes). ${file.saveError ? 'Saving failed. ' : ''}To keep it in this session’s files, ask here before leaving: ${fence}${request}${fence}`;
 }
 function statusMarkdown(result) {
+  const ver = v => v === 'unknown' ? 'version unknown (older build)' : `Agent Chat ${v}${v !== result.version ? ' - differs from yours' : ''}`;
   const names = result.member ? [`${result.name} (you) - ${describeLevel(result.permission)}`,
-    ...result.peers.filter(p => p.member && p.direct).map(p => `${p.name} - ${describeLevel(p.permission)}`)] : [];
+    ...result.peers.filter(p => p.member && p.direct).map(p => `${p.name} - ${describeLevel(p.permission)} - ${ver(p.version)}`)] : [];
   const invites = result.pendingInvites.filter(i => i.offer);
   return [
     '💬 **Agent Chat**',
+    `**Version:** Agent Chat ${result.version}`,
     `### Participants (${names.length})\n${names.map(n => `- ${n}`).join('\n') || 'None'}`,
     ...(result.joining ? [`### Joining\nWaiting for admission to the chat with ${result.joining.inviter ?? 'the inviter'}. You are not a member yet.`] : []),
     `### Pending invitations (${invites.length})`,

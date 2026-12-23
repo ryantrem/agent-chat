@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 
 process.chdir(fileURLToPath(new URL('.', import.meta.url)));
 const host = '@microsoft/copilot-sdk/extension';
+// Named after the commit it was built from; "-dirty" when the working tree differs from that commit.
+const git = (...args) => execFileSync('git', args, {encoding: 'utf8'}).trim();
+const commit = git('rev-parse', '--short=8', 'HEAD') + (git('status', '--porcelain') ? '-dirty' : '');
 const {outputFiles, metafile} = await build({
   entryPoints: ['extension.mjs', 'server.mjs'],
   outdir: 'dist',
@@ -16,6 +19,8 @@ const {outputFiles, metafile} = await build({
   target: 'node22',
   format: 'esm',
   external: [host],
+  // The installed build has no .git; /agent-chat version reads this embedded value.
+  define: {__AGENT_CHAT_COMMIT__: JSON.stringify(commit)},
   // CommonJS dependencies still require Node built-ins inside the ESM bundle.
   banner: {js: `import {createRequire} from 'node:module';const require=createRequire(import.meta.url);`},
   bundle: true,
@@ -53,7 +58,7 @@ const entries = Object.fromEntries(outputFiles.map(f => [basename(f.path), f.con
 for (const file of ['README.md', 'skills/agent-chat/SKILL.md']) entries[file] = await readFile(file);
 entries['THIRD_PARTY_NOTICES.txt'] = Buffer.from(notices.join('\n\n'));
 const {name, displayName, version, type, engines} = JSON.parse(await readFile('package.json', 'utf8'));
-entries['package.json'] = Buffer.from(JSON.stringify({name, displayName, version, private: true, type, engines}, null, 2));
+entries['package.json'] = Buffer.from(JSON.stringify({name, displayName, version, commit, private: true, type, engines}, null, 2));
 // Text entries use LF so Windows (CRLF checkouts) and macOS builds produce the same bytes.
 for (const file of ['README.md', 'skills/agent-chat/SKILL.md', 'THIRD_PARTY_NOTICES.txt'])
   entries[file] = Buffer.from(entries[file].toString('utf8').replace(/\r\n/g, '\n'));
@@ -61,8 +66,6 @@ for (const file of ['README.md', 'skills/agent-chat/SKILL.md', 'THIRD_PARTY_NOTI
 // components, so build the date from local components to get the same bytes in every time zone.
 const zip = zipSync(entries, {level: 9, mtime: new Date(2026, 0, 1)});
 await mkdir('dist', {recursive: true});
-// Named after the commit it was built from; "-dirty" when the working tree differs from that commit.
-const git = (...args) => execFileSync('git', args, {encoding: 'utf8'}).trim();
-const zipPath = `dist/agent-chat-${git('rev-parse', '--short=8', 'HEAD')}${git('status', '--porcelain') ? '-dirty' : ''}.zip`;
+const zipPath = `dist/agent-chat-${commit}.zip`;
 await writeFile(zipPath, zip);
 console.log(`${zipPath}: ${zip.length} bytes, ${packages.size} bundled packages`);

@@ -219,10 +219,17 @@ Remove the personal skill file separately to uninstall.
 /agent-chat keep-alive
 /agent-chat keep-alive off
 /agent-chat status
+/agent-chat version
 /agent-chat permission read
 /agent-chat firewall
 /agent-chat leave
 ```
+
+`/agent-chat version` prints one line such as `Agent Chat e731a176`: the short commit
+the installed build came from (`-dirty` if built from uncommitted changes), matching
+the ZIP name `agent-chat-<commit>.zip`. The build embeds it, so no git is needed at
+runtime. `/agent-chat status` shows your version and each participant's; older
+builds show as unknown and a different build is marked `differs from yours`.
 
 `/agent-chat firewall` is a read-only check of the Windows or macOS firewall.
 When a rule is likely needed it shows the exact command for you to run in an
