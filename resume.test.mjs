@@ -21,9 +21,11 @@ export async function joinSession({tools}) {
   process.stdin.setEncoding('utf8').on('data', chunk => {
     buffer += chunk;
     for (let i; (i = buffer.indexOf('\\n')) >= 0;) {
-      const {id, name, args, hangNext} = JSON.parse(buffer.slice(0, i));
+      const {id, name, args, hangNext, hold, release} = JSON.parse(buffer.slice(0, i));
       buffer = buffer.slice(i + 1);
       if (hangNext) { globalThis.hangNext = true; continue; }
+      if (hold) { globalThis.held = []; continue; }
+      if (release) { for (const [m, resolve] of globalThis.held) { emit({send: m}); resolve('message'); } globalThis.held = undefined; continue; }
       defs.get(name).handler(args).then(result => emit({id, result}));
     }
   });
@@ -34,6 +36,8 @@ export async function joinSession({tools}) {
       if (process.env.FAKE_SEND === 'hang') return new Promise(() => {});
       // On request, the next send never settles (a suspected app behavior, not confirmed).
       if (globalThis.hangNext) { globalThis.hangNext = false; emit({sendHung: message}); return new Promise(() => {}); }
+      // While held, sends stay unsettled until released, like the app delaying them during a busy session.
+      if (globalThis.held) { emit({sendHung: message}); return new Promise(resolve => globalThis.held.push([message, resolve])); }
       emit({send: message});
       return 'message';
     },
@@ -95,6 +99,8 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     await first.call('agent_chat_create', {name: 'MSDevBox1', permission: 'full'});
     await first.kill();
     const resumed = [start(), start(), start()];
+    // Wait for the first notice (slow under a loaded test run), then long enough to catch any duplicate.
+    for (const end = Date.now() + 20000; !resumed.some(r => r.sends.length) && Date.now() < end; ) await sleep(100);
     await settle();
     const notices = resumed.flatMap(r => r.sends);
     assert.equal(notices.length, 1, 'exactly one notice across concurrently resumed instances');
@@ -226,13 +232,15 @@ test('the adapter starts its server without node on PATH', {timeout: 60000}, asy
 // admitted, leaving its join event unread. Then the host broadcasts and both guests reply at once. Each stage
 // is checked separately: reply sent, received into the host inbox, desktop wake, drain.
 // Windows only: invite copies to the clipboard, which this test disables by pointing SystemRoot elsewhere.
-async function threeWay({hangJoinWake}) {
+async function threeWay({hangJoinWake, hold}) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-3way-')));
   const id = '0bb00000-0000-4000-8000-000000000004';
   const root = join(home, '.copilot', 'session-state', id);
   const env = {...process.env, HOME: home, USERPROFILE: home, FAKE_ROOT: root, FAKE_SESSION_ID: id,
     AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
-    AGENT_CHAT_WAKE_TIMEOUT_MS: '1000', AGENT_CHAT_WAKE_RECHECK_MS: '600000'};
+    // Timeout shorter than the recheck, as in production (15 s vs 30 s).
+    AGENT_CHAT_WAKE_TIMEOUT_MS: hold ? '500' : '1000', AGENT_CHAT_WAKE_RECHECK_MS: hold || hangJoinWake ? '1000' : '600000',
+    AGENT_CHAT_WAKE_REPLACE_MS: hangJoinWake ? '2000' : '600000'};
   let child;
   const guests = [];
   try {
@@ -305,15 +313,31 @@ async function threeWay({hangJoinWake}) {
     const pending = (await host('agent_chat_status')).unread;
     assert.ok(pending >= 1, 'the membership event is still unread before the broadcast');
 
+    if (hold) child.stdin.write(JSON.stringify({hold: true}) + '\n');
     const beforeReplies = sends.length;
     const {queuedTo} = await host('agent_chat_send', {to: '@everyone', text: 'hello everyone'});
     assert.deepEqual([...queuedTo].sort(), ['Guest A', 'Guest B']);
     // Both replies arrive right around the host's send turn.
     await Promise.all([a('send', {to: 'Host', text: 'reply from A'}), b('send', {to: 'Host', text: 'reply from B'})]);
     await until(async () => (await host('agent_chat_status')).unread >= pending + 2, 'both replies reach the host inbox');
+    if (hold) {
+      // The app holds the wake while the session is busy: rechecks and timeouts must not stack more sends.
+      const heldBefore = hung.length;
+      await until(() => hung.length > heldBefore, 'a wake is attempted and held');
+      // Longer than the send timeout plus the 5 s wake rate limit, when stacked sends used to start.
+      await sleep(9000);
+      assert.equal(hung.length, heldBefore + 1, 'only one wake send is outstanding');
+      child.stdin.write(JSON.stringify({release: true}) + '\n');
+    }
     await until(() => sends.length > beforeReplies, 'the replies wake the host chat');
     const texts = (await drain()).map(e => e.text);
     assert.ok(texts.includes('reply from A') && texts.includes('reply from B'), JSON.stringify(texts));
+    if (hold) {
+      // Once delivered and drained, no burst of stacked wakes follows.
+      const after = sends.length + hung.length;
+      await sleep(3000);
+      assert.equal(sends.length + hung.length, after, 'no stacked wakes flush after the held one');
+    }
   } finally {
     await Promise.all(guests.map(g => g.close().catch(() => {})));
     if (child) { child.kill(); await once(child, 'exit'); }
@@ -323,3 +347,4 @@ async function threeWay({hangJoinWake}) {
 const win = {timeout: 120000, skip: process.platform !== 'win32'};
 test('3-way: both replies to a broadcast wake the host while a join event is unread', win, () => threeWay({hangJoinWake: false}));
 test('3-way: a join wake that never settles does not block the replies’ wake', win, () => threeWay({hangJoinWake: true}));
+test('3-way: a wake the app holds while busy is not stacked with duplicates', win, () => threeWay({hold: true}));
