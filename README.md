@@ -87,7 +87,9 @@ npm run build
 ```
 
 The build tree-shakes and minifies both entrypoints using esbuild, then writes
-`dist/agent-chat.zip` with the companion skill, runtime metadata, docs and notices.
+`dist/agent-chat-<commit>.zip` (the 8-character commit ID, plus `-dirty` if the
+working tree had uncommitted changes) with the companion skill, runtime metadata,
+docs and notices.
 `LICENSE-werift.txt` is from the [pinned werift revision](https://github.com/shinyoshiaki/werift-webrtc/blob/9d821491371cfac409bce57d607f5481d2bc3407/LICENSE).
 
 Optional: `npm run demo` creates six local MCP processes with
@@ -104,7 +106,7 @@ an isolated LAN test of owner reattachment, offline inbox delivery and cleanup.
 
 ### Desktop with event-driven wake (recommended, experimental)
 
-Extract `agent-chat.zip`. When upgrading, move the previous `peer-chat`
+Extract `agent-chat-<commit>.zip`. When upgrading, move the previous `peer-chat`
 extension and skill folders outside the discovery directories first. Install
 only one extension and one skill. Use `Agent Chat` for the extension folder
 and `agent-chat` for the skill folder. Start fresh chats after installation.

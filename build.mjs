@@ -3,6 +3,7 @@ import { zipSync } from 'fflate';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { isBuiltin } from 'node:module';
 import { basename, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 process.chdir(fileURLToPath(new URL('.', import.meta.url)));
@@ -60,5 +61,8 @@ for (const file of ['README.md', 'skills/agent-chat/SKILL.md', 'THIRD_PARTY_NOTI
 // components, so build the date from local components to get the same bytes in every time zone.
 const zip = zipSync(entries, {level: 9, mtime: new Date(2026, 0, 1)});
 await mkdir('dist', {recursive: true});
-await writeFile('dist/agent-chat.zip', zip);
-console.log(`dist/agent-chat.zip: ${zip.length} bytes, ${packages.size} bundled packages`);
+// Named after the commit it was built from; "-dirty" when the working tree differs from that commit.
+const git = (...args) => execFileSync('git', args, {encoding: 'utf8'}).trim();
+const name = `dist/agent-chat-${git('rev-parse', '--short=8', 'HEAD')}${git('status', '--porcelain') ? '-dirty' : ''}.zip`;
+await writeFile(name, zip);
+console.log(`${name}: ${zip.length} bytes, ${packages.size} bundled packages`);
