@@ -63,6 +63,6 @@ const zip = zipSync(entries, {level: 9, mtime: new Date(2026, 0, 1)});
 await mkdir('dist', {recursive: true});
 // Named after the commit it was built from; "-dirty" when the working tree differs from that commit.
 const git = (...args) => execFileSync('git', args, {encoding: 'utf8'}).trim();
-const name = `dist/agent-chat-${git('rev-parse', '--short=8', 'HEAD')}${git('status', '--porcelain') ? '-dirty' : ''}.zip`;
-await writeFile(name, zip);
-console.log(`${name}: ${zip.length} bytes, ${packages.size} bundled packages`);
+const zipPath = `dist/agent-chat-${git('rev-parse', '--short=8', 'HEAD')}${git('status', '--porcelain') ? '-dirty' : ''}.zip`;
+await writeFile(zipPath, zip);
+console.log(`${zipPath}: ${zip.length} bytes, ${packages.size} bundled packages`);
