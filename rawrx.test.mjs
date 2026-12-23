@@ -25,14 +25,17 @@ test('counts every raw datagram and records unknown sources, without affecting d
     watchRawSockets(ice, counters);
     await send(known, socket.address().port);
     for (const s of strangers) await send(s, socket.address().port);
+    await send(strangers[0], socket.address().port);
     await sleep(200);
     const [report] = rawReport(counters);
     assert.equal(report.socket, `host:127.0.0.1:${socket.address().port}`);
-    assert.equal(report.rawRx, 7, 'counted once despite repeated watch calls');
-    assert.equal(report.rawRxUnknownSource, 6);
-    assert.deepEqual(report.recentUnknown.map(u => u.source), strangers.slice(1).map(s => `127.0.0.1:${s.address().port}`));
+    assert.equal(report.rawRx, 8, 'counted once despite repeated watch calls');
+    assert.equal(report.rawRxUnknownSource, 7);
+    assert.deepEqual(report.recentUnknown.map(u => u.source), [...strangers.slice(2), strangers[0]].map(s => `127.0.0.1:${s.address().port}`));
+    assert.deepEqual(report.unknownSources, strangers.map((s, i) => ({source: `127.0.0.1:${s.address().port}`, count: i ? 1 : 2})),
+      'every unknown sender is kept with its own count, not only the most recent five');
     assert.ok(report.recentUnknown.every(u => !Number.isNaN(Date.parse(u.at))));
-    assert.equal(delivered.length, 7, 'other listeners still receive every datagram');
+    assert.equal(delivered.length, 8, 'other listeners still receive every datagram');
   } finally {
     for (const s of [socket, known, ...strangers]) s.close();
   }

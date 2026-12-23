@@ -229,32 +229,64 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
     if (!g) { report('no gateway', {searched, reason: found.reason, ...ignored}); return none; }
     let external;
     try { external = /<NewExternalIPAddress>([^<]+)/i.exec(await soap(g, 'GetExternalIPAddress', ''))?.[1]?.trim(); } catch {}
-    const ports = [], mappings = [];
+    // Who the router sends an external UDP port to: {client, port}, null when unmapped (714), or undefined
+    // when the router cannot say. Status names the owner without full addresses.
+    async function lookup(port) {
+      try {
+        const text = await soap(g, 'GetSpecificPortMappingEntry', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort><NewProtocol>UDP</NewProtocol>`);
+        const client = /<NewInternalClient>([^<]+)/i.exec(text)?.[1]?.trim();
+        const internal = Number(/<NewInternalPort>(\d+)/i.exec(text)?.[1]);
+        return ipv4(client) && internal ? {client, port: internal} : undefined;
+      } catch (e) { return e.code === 714 ? null : undefined; }
+    }
+    const owner = (found, base) => found.client === base ? 'this host' : `another LAN host (.${found.client.split('.').pop()})`;
+    const ports = [], added = [], mappings = [];
     for (const [i, c] of srflx.entries()) {
       const entry = {externalPort: c.port, internalPort: c.relatedPort, interface: bases[i] ? nameOf(bases[i]) : 'unknown interface'};
       if (mappings.some(m => m.externalPort === c.port)) continue;
       mappings.push(entry);
       if (bases[i] !== g.local.address) { entry.result = 'skipped'; entry.reason = 'ICE socket is not on the gateway interface'; continue; }
       if (external && c.host !== external) { entry.result = 'skipped'; entry.reason = 'reflexive address is not the gateway external address (another NAT in the path)'; continue; }
+      // Never take over another host's mapping: with a port-preserving router, two LAN hosts in the same
+      // range can bind the same local port, and that host's mapping receives what peers send to this port.
+      const before = await lookup(c.port);
+      if (before && (before.client !== bases[i] || before.port !== c.relatedPort)) {
+        Object.assign(entry, {result: 'conflict', internalClient: owner(before, bases[i]), srflxReachable: false,
+          reason: 'the router already sends this external port to another mapping, so peers cannot reach this candidate through it'});
+        continue;
+      }
       try {
         await soap(g, 'AddPortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${c.port}</NewExternalPort>` +
           `<NewProtocol>UDP</NewProtocol><NewInternalPort>${c.relatedPort}</NewInternalPort>` +
           `<NewInternalClient>${bases[i]}</NewInternalClient><NewEnabled>1</NewEnabled>` +
           `<NewPortMappingDescription>agent-chat</NewPortMappingDescription><NewLeaseDuration>${lease}</NewLeaseDuration>`);
-        entry.result = 'mapped';
-        ports.push(c.port);
       } catch (e) {
         entry.result = 'failed';
         if (e.code) entry.errorCode = e.code;
         entry.error = e.description ?? (e instanceof UpnpError ? e.message : e.name === 'TimeoutError' ? 'timed out' : 'request failed');
+        continue;
+      }
+      // Counted as mapped only when the router confirms it points at this ICE socket.
+      const after = await lookup(c.port);
+      if (after && after.client === bases[i] && after.port === c.relatedPort) {
+        Object.assign(entry, {result: 'mapped', internalClient: 'this host'});
+        ports.push(c.port);
+        added.push(c.port);
+      } else if (after) {
+        Object.assign(entry, {result: 'conflict', internalClient: owner(after, bases[i]), srflxReachable: false,
+          reason: 'the router kept or set a different target for this external port'});
+      } else {
+        Object.assign(entry, {result: 'unverified', reason: 'the router did not report the mapping after adding it'});
+        added.push(c.port);
       }
     }
-    const failed = mappings.some(m => m.result === 'failed');
+    const failed = mappings.some(m => ['failed', 'conflict'].includes(m.result));
     report(ports.length ? (ports.length === mappings.length ? 'mapped' : 'partially mapped') : failed ? 'mapping failed' : 'not mapped', {
       searched, gateway: {interface: g.local.name, service: g.service, ...(g.model && {model: g.model})},
       externalAddressMatches: external ? srflx.some(c => c.host === external) : 'unknown', mappings, ...ignored});
+    // Only mappings this host added are deleted; another host's mapping is never touched.
     return {ports, release() {
-      for (const port of ports) soap(g, 'DeletePortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort>` +
+      for (const port of added) soap(g, 'DeletePortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort>` +
         `<NewProtocol>UDP</NewProtocol>`).catch(() => {});
     }};
   }

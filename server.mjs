@@ -193,7 +193,7 @@ function upnpState(u) {
   if (u.state === 'not attempted') return 'Not checked yet (checked when an invitation or join is created)';
   if (u.state === 'no gateway') return `No gateway found${u.searched?.length ? ` (searched ${u.searched.join(', ')})` : ''}`;
   if (!u.gateway) return u.state;
-  const ports = (u.mappings ?? []).map(m => `port ${m.externalPort} ${m.result}${m.errorCode ? ` (error ${m.errorCode}${m.error ? ` ${m.error}` : ''})` : m.error ? ` (${m.error})` : m.reason ? ` (${m.reason})` : ''}`);
+  const ports = (u.mappings ?? []).map(m => `port ${m.externalPort} ${m.result}${m.errorCode ? ` (error ${m.errorCode}${m.error ? ` ${m.error}` : ''})` : m.error ? ` (${m.error})` : m.reason ? ` (${m.reason})` : ''}${m.internalClient && m.result !== 'mapped' ? ` (router target: ${m.internalClient})` : ''}`);
   return `Gateway on ${u.gateway.interface}; ${ports.join('; ') || u.state}`;
 }
 function guidance(action, result, args) {

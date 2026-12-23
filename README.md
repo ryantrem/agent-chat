@@ -14,6 +14,13 @@ server-reflexive candidates, `upnp.mjs` tries SSDP discovery and UPnP IGD
 port mapping. No Agent Chat command is needed. It requests a 15-minute UDP
 forward to the local socket, without restricting the remote host. If the
 gateway reports an external address, only matching candidates are mapped.
+Before adding a mapping, Agent Chat asks the router (`GetSpecificPortMappingEntry`)
+where that external port already goes. It never overwrites a mapping that
+targets another LAN host: that port is reported as `conflict`, and peers cannot
+reach this computer's server-reflexive candidate on it. After adding, it asks
+again and counts the port as `mapped` only if the router confirms it targets
+this computer; otherwise the port is reported as `conflict` or `unverified`.
+Closing a link deletes only mappings this computer added.
 There is no lease renewal. Closing a link attempts deletion; cleanup is not
 guaranteed. Discovery or mapping failure does not prevent ordinary direct ICE.
 Use only on trusted networks where you have permission to request mappings.
@@ -30,8 +37,10 @@ interface that owns its ICE socket. Ports on other interfaces are skipped. A
 found gateway is cached for 10 minutes and a missing one for 30 seconds.
 `/agent-chat status` shows the latest result. `agent_chat_status` includes it as
 `upnp`: the gateway interface, or the interfaces searched when there is no
-gateway, each port's result (`mapped`, `skipped` or `failed` with the
-router's UPnP error code), and `ignored` replies with their reason (`self`,
+gateway, each port's result (`mapped`, `skipped`, `conflict`, `unverified` or
+`failed` with the router's UPnP error code) and its router target
+(`internalClient`: `this host`, or `another LAN host (.13)` with only the last
+address octet), and `ignored` replies with their reason (`self`,
 `off-subnet`, `no WAN service`, `control URL on another host`, `description
 unavailable` or `invalid location`). It includes no addresses or URLs.
 
@@ -464,8 +473,9 @@ admission or explicit leave). No extra traffic or telemetry is needed.
 Each link report also includes `rawUdp`, one entry per ICE UDP socket:
 `rawRx` counts every datagram the socket received before any STUN or DTLS
 parsing, `rawRxUnknownSource` counts those from addresses that are not a
-known remote candidate or the selected pair, and `recentUnknown` lists the
-last five such sources with timestamps. Its `checkSummary` ends with the
+known remote candidate or the selected pair, `recentUnknown` lists the
+last five such sources with timestamps, and `unknownSources` counts packets
+per sending address for the first ten distinct ones. Its `checkSummary` ends with the
 totals. Each entry in `agent_chat_status` `peers` also carries `rawUdp`, so the
 counts stay visible while a link is connected. If the peer's checks are sent but `rawRx` stays at zero, the packets
 are dropped before reaching this process (for example by a router or the OS
@@ -582,7 +592,10 @@ UDP observed".
 **Tradeoffs.** A ports-only rule keeps working across Copilot updates with no
 further steps, but any program on this computer that listens on those 64 UDP
 ports can receive inbound traffic through it. The range sits below the Windows dynamic port range
-(49152 and up), so other programs' random ports never land in it. Each link
+(49152 and up), so other programs' random ports never land in it. Each new
+link starts at a random port in the range (or at its start when fewer than
+eight ports are free from there), so computers behind the same router rarely
+use the same port. Each link
 uses one port per local IPv4 address; when the range is used up, invitations
 and joins fail with "No free UDP port in Agent Chat's firewall port range
 ...".

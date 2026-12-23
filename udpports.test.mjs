@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { writeFile } from 'node:fs/promises';
-import { configuredPorts, outsideRange, parsePortRange } from './udpports.mjs';
+import { configuredPorts, outsideRange, parsePortRange, randomizeStart } from './udpports.mjs';
 
 test('the port range is optional and validated', () => {
   assert.equal(parsePortRange(undefined), undefined);
@@ -114,4 +114,16 @@ test('ICE sockets bind inside the range, peers still connect, and exhaustion fai
     await Promise.all(peers.map(p => p.client.close().catch(() => {})));
     await rm(home, {recursive: true, force: true}).catch(() => {});
   }
+});
+
+test('the first ICE port is random within the range and falls back to the bottom when too few are free there', async () => {
+  const ice = [42800, 42863];
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: async () => true}), 42832);
+  assert.deepEqual(ice, [42832, 42863]);
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.99, free: async () => true}), 42800, 'only 1 port left above 42863');
+  const taken = new Set([42833, 42834]);
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: async p => !taken.has(p)}), 42832);
+  const starts = new Set();
+  for (let i = 0; i < 20; i++) starts.add(await randomizeStart(ice, [42800, 42863], {free: async () => true}));
+  assert.ok(starts.size > 1, 'different links start at different ports');
 });

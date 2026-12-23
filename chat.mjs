@@ -9,7 +9,7 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 import { mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
-import { PORTS_ENV, configuredPorts, serialize } from './udpports.mjs';
+import { PORTS_ENV, configuredPorts, randomizeStart, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
 
 const root = dataRoot();
@@ -363,12 +363,14 @@ export function createChat(notify, confirmFile, sessionRoot) {
     check([...links].filter(l => l.peer).length < 7 && (!peer || (id(peer) && peer !== me && !find(peer))), 'Duplicate peer or room full');
     const udpPorts = configuredPorts();
     check(!udpPorts?.error, udpPorts?.error);
+    const icePorts = udpPorts?.range && [...udpPorts.range];
     const pc = new RTCPeerConnection({
       iceServers: process.env.AGENT_CHAT_LAN_ONLY === '1' ? [] : [{urls: 'stun:stun.l.google.com:19302'}],
       iceUseDefaultStunServer: false,
       iceUseTcp: false,
       iceGatheringCompletion: 'blocking',
-      ...(udpPorts?.range && {icePortRange: udpPorts.range}),
+      // werift reads this array when it gathers, so randomizeStart can pick the first port under the lock.
+      ...(icePorts && {icePortRange: icePorts}),
       // The answerer must still accept incoming checks after its own early checks exhaust.
       iceIncomingCheckTimeout: (lifetime + queueWindow + negotiation) / 1000,
       maxMessageSize: 32768
@@ -382,7 +384,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     });
     l.ready = (async () => {
       // Gathering binds the ICE sockets; with a fixed range, one gather at a time picks free ports.
-      const gather = udpPorts?.range ? task => gatherInRange(task) : task => task();
+      const gather = icePorts ? task => gatherInRange(async () => { await randomizeStart(icePorts, udpPorts.range); return task(); }) : task => task();
       if (offer === undefined) {
         bind(l, pc.createDataChannel('agent-chat-v3'));
         await gather(async () => pc.setLocalDescription(await pc.createOffer()));

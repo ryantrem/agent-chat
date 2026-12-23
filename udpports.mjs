@@ -1,3 +1,4 @@
+import dgram from 'node:dgram';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -72,6 +73,18 @@ export async function bindInRange(create, address, [min, max]) {
     if (socket) return socket;
   }
   throw Error(`No free UDP port in ${PORTS_ENV}`);
+}
+
+// Sets ice[0], the first port werift tries for new ICE sockets (it scans up to ice[1]), to a random port in
+// [min, max], so hosts sharing one range behind the same router rarely bind, and get mapped to, the same
+// port. Falls back to min when fewer than need ports are free from there. Call under the gather lock.
+export async function randomizeStart(ice, [min, max], {random = Math.random, need = 8, free = port => attempt(() => dgram.createSocket('udp4'), '0.0.0.0', port).then(s => s ? new Promise(r => s.close(() => r(true))) : false)} = {}) {
+  const start = min + Math.floor(random() * (max - min + 1));
+  let count = 0;
+  for (let port = start; port <= max && count < need; port++) if (await free(port)) count++;
+  ice[0] = count >= need ? start : min;
+  ice[1] = max;
+  return ice[0];
 }
 
 // Runs gathers one at a time: werift probes a free port before binding it, so concurrent

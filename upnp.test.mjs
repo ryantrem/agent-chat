@@ -27,20 +27,89 @@ async function deliver({onResponse}, replies) {
   return heard;
 }
 
-function fakeRouter({failPort} = {}) {
+// A router with a mapping table. owned: {port: client} entries already held by other hosts.
+// keepOwner: AddPortMapping succeeds but the router keeps the existing target, as some routers do.
+function fakeRouter({failPort, owned = {}, keepOwner = false, noLookup = false} = {}) {
   const calls = [];
+  const table = new Map(Object.entries(owned).map(([port, client]) => [Number(port), {client, port: Number(port)}]));
+  const fault = (code, text) => new Response(`<s:Fault><detail><UPnPError><errorCode>${code}</errorCode><errorDescription>${text}</errorDescription></UPnPError></detail></s:Fault>`, {status: 500});
+  const field = (body, name) => new RegExp(`<${name}>([^<]+)`).exec(body)?.[1];
   async function request(url, init = {}) {
     calls.push({url, action: init.headers?.SOAPAction, body: init.body});
     if (url === 'http://192.168.88.1:1900/desc.xml') return new Response(description);
     if (url !== 'http://192.168.88.1:1900/ctl') throw Error(`Unexpected fetch ${url}`);
-    if (init.headers.SOAPAction.endsWith('#GetExternalIPAddress"'))
+    const action = init.headers.SOAPAction;
+    if (action.endsWith('#GetExternalIPAddress"'))
       return new Response('<NewExternalIPAddress>203.0.113.5</NewExternalIPAddress>');
-    if (init.headers.SOAPAction.endsWith('#AddPortMapping"') && init.body.includes(`<NewExternalPort>${failPort}<`))
-      return new Response('<s:Fault><detail><UPnPError><errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription></UPnPError></detail></s:Fault>', {status: 500});
+    const port = Number(field(init.body, 'NewExternalPort'));
+    if (action.endsWith('#GetSpecificPortMappingEntry"')) {
+      if (noLookup) return fault(401, 'Invalid Action');
+      const m = table.get(port);
+      return m ? new Response(`<NewInternalPort>${m.port}</NewInternalPort><NewInternalClient>${m.client}</NewInternalClient>`) : fault(714, 'NoSuchEntryInArray');
+    }
+    if (action.endsWith('#AddPortMapping"')) {
+      if (port === failPort) return fault(718, 'ConflictInMappingEntry');
+      if (!(keepOwner && table.has(port))) table.set(port, {client: field(init.body, 'NewInternalClient'), port: Number(field(init.body, 'NewInternalPort'))});
+      return new Response('<ok/>');
+    }
+    if (action.endsWith('#DeletePortMapping"')) table.delete(port);
     return new Response('<ok/>');
   }
-  return {calls, request};
+  return {calls, request, table};
 }
+const gatewayOnly = router => createUpnp({
+  interfaces: () => locals, route: async () => '192.168.88.8', fetch: router.request,
+  find: (searched, options) => deliver(options, [{location: 'http://192.168.88.1:1900/desc.xml', local: locals[2]}])
+});
+const actions = router => router.calls.filter(c => c.action).map(c => /#(\w+)"/.exec(c.action)[1]).filter(a => a !== 'GetExternalIPAddress');
+
+test('a port the router already sends to another LAN host is never overwritten', async () => {
+  const router = fakeRouter({owned: {42801: '192.168.88.13'}});
+  const upnp = gatewayOnly(router);
+  const mapping = await upnp.mapReflexive([srflx('192.168.88.8', 42801, 42801), srflx('192.168.88.8', 42830, 42830)]);
+  assert.deepEqual(actions(router), ['GetSpecificPortMappingEntry', 'GetSpecificPortMappingEntry', 'AddPortMapping', 'GetSpecificPortMappingEntry']);
+  assert.ok(!router.calls.some(c => c.action?.endsWith('#AddPortMapping"') && c.body.includes('<NewExternalPort>42801<')));
+  assert.deepEqual(mapping.ports, [42830]);
+  const [conflict, mapped] = upnp.status().mappings;
+  assert.deepEqual([conflict.result, conflict.internalClient, conflict.srflxReachable], ['conflict', 'another LAN host (.13)', false]);
+  assert.deepEqual([mapped.result, mapped.internalClient], ['mapped', 'this host']);
+  assert.equal(upnp.status().state, 'partially mapped');
+  assert.doesNotMatch(JSON.stringify(upnp.status()), /\d+\.\d+\.\d+\.\d+/, 'status names the other host without its full address');
+  mapping.release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(router.table.get(42801).client, '192.168.88.13', 'release never deletes the other host’s mapping');
+  assert.equal(router.table.has(42830), false);
+});
+
+test('an added mapping counts only after the router confirms it targets this host', async () => {
+  // The lookup before adding misses (a race, or a router that hides entries), and the router keeps its target.
+  const router = fakeRouter({keepOwner: true});
+  const lookups = router.request;
+  let first = true;
+  router.request = async (url, init) => {
+    const response = await lookups(url, init);
+    if (first && init?.headers?.SOAPAction?.endsWith('#GetSpecificPortMappingEntry"')) {
+      first = false;
+      router.table.set(42801, {client: '192.168.88.13', port: 42801});
+    }
+    return response;
+  };
+  const raced = gatewayOnly(router);
+  const mapping = await raced.mapReflexive([srflx('192.168.88.8', 42801, 42801)]);
+  assert.deepEqual(actions(router), ['GetSpecificPortMappingEntry', 'AddPortMapping', 'GetSpecificPortMappingEntry']);
+  assert.deepEqual(mapping.ports, []);
+  assert.deepEqual(raced.status().mappings.map(m => [m.result, m.internalClient]), [['conflict', 'another LAN host (.13)']]);
+  assert.equal(raced.status().state, 'mapping failed');
+
+  // A router without GetSpecificPortMappingEntry: the mapping is added but reported unverified, not mapped.
+  const plain = fakeRouter({noLookup: true});
+  const unverified = await gatewayOnly(plain).mapReflexive([srflx('192.168.88.8', 42802, 42802)]);
+  assert.deepEqual(unverified.ports, []);
+  assert.equal(plain.table.get(42802).client, '192.168.88.8');
+  unverified.release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(plain.table.has(42802), false, 'an unverified mapping this host added is still removed');
+});
 
 test('maps only ICE sockets on the interface where the router answered, with per-port results', async () => {
   const router = fakeRouter({failPort: 50003});
