@@ -7,7 +7,7 @@ import { basename, isAbsolute, join } from 'node:path';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
-import { mapReflexive, upnpStatus } from './upnp.mjs';
+import { dropReflexive, mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
 import { PORTS_ENV, configuredPorts, randomizeStart, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
@@ -396,12 +396,21 @@ export function createChat(notify, confirmFile, sessionRoot) {
       check(links.has(l), 'Negotiation cancelled');
       l.raw = watchRawSockets(pc.iceTransports[0]?.connection, l.raw);
       // Let symmetric-NAT peers reach our srflx candidate through a UPnP router mapping.
-      // Mapping runs in the background: peers only check this candidate after the token handoff.
+      // Before the code is returned, wait briefly for the router's existing-mapping check: a srflx candidate on
+      // an external port the router sends to another LAN host is left out, since peers would reach that host.
+      // Adding the mapping finishes in the background; a router slower than the wait is only reported in status.
+      let unreachable = [], waiting = true, wait, checked;
+      const done = new Promise(r => { checked = r; });
       const mapping = mapReflexive(pc.iceTransports[0]?.connection.localCandidates ?? [],
-        {helperPorts: udpPorts?.range && {range: udpPorts.range, lock: gatherInRange}}).catch(() => ({release() {}}));
+        {helperPorts: udpPorts?.range && {range: udpPorts.range, lock: gatherInRange},
+          onChecked(ports) { if (!waiting) return false; unreachable = ports; checked(); return true; }})
+        .catch(() => ({release() {}}));
       l.upnp = {release: () => void mapping.then(m => m.release())};
+      await Promise.race([done, mapping, new Promise(r => { wait = setTimeout(r, Number(process.env.AGENT_CHAT_UPNP_WAIT_MS ?? 4000)); })]);
+      waiting = false;
+      clearTimeout(wait);
       check(links.has(l), 'Negotiation cancelled');
-      const sdp = pc.localDescription?.sdp;
+      const sdp = dropReflexive(pc.localDescription?.sdp, unreachable);
       check(sdp?.includes('a=candidate:'), 'No direct candidates');
       return sdp;
     })().catch(e => {

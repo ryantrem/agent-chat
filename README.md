@@ -16,8 +16,11 @@ forward to the local socket, without restricting the remote host. If the
 gateway reports an external address, only matching candidates are mapped.
 Before adding a mapping, Agent Chat asks the router (`GetSpecificPortMappingEntry`)
 where that external port already goes. It never overwrites a mapping that
-targets another LAN host: that port is reported as `conflict`, and peers cannot
-reach this computer's server-reflexive candidate on it. After adding, it asks
+targets another LAN host: that port is reported as `conflict`, and its
+server-reflexive candidate is left out of the invitation or join code, since
+peers sending to it would reach the other host. The code waits up to 4 seconds
+for this check (`AGENT_CHAT_UPNP_WAIT_MS`); a slower router or a conflict found
+only after adding is reported in status without changing the code. After adding, it asks
 again and counts the port as `mapped` only if the router confirms it targets
 this computer; otherwise the port is reported as `conflict` or `unverified`.
 Closing a link deletes only mappings this computer added.

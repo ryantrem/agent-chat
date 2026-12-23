@@ -81,6 +81,28 @@ test('a port the router already sends to another LAN host is never overwritten',
   assert.equal(router.table.has(42830), false);
 });
 
+test('a conflicting srflx candidate is reported before any mapping is added and left out of the code', async () => {
+  const router = fakeRouter({owned: {42801: '192.168.88.13'}});
+  const upnp = gatewayOnly(router);
+  let checkedAt;
+  await upnp.mapReflexive([srflx('192.168.88.8', 42801, 42801), srflx('192.168.88.8', 42830, 42830)],
+    {onChecked(ports) { checkedAt = {ports, actions: actions(router)}; return true; }});
+  assert.deepEqual(checkedAt, {ports: [42801], actions: ['GetSpecificPortMappingEntry', 'GetSpecificPortMappingEntry']});
+  const [conflict, mapped] = upnp.status().mappings;
+  assert.equal(conflict.candidate, 'left out of the invitation or join code');
+  assert.equal(mapped.candidate, undefined);
+  const sdp = ['v=0', 'a=candidate:1 1 udp 2130706431 192.168.88.8 42801 typ host',
+    'a=candidate:2 1 udp 1694498815 203.0.113.5 42801 typ srflx raddr 0.0.0.0 rport 42801',
+    'a=candidate:3 1 udp 1694498815 203.0.113.5 42830 typ srflx raddr 0.0.0.0 rport 42830', ''].join('\r\n');
+  const { dropReflexive } = await import('./upnp.mjs');
+  assert.equal(dropReflexive(sdp, checkedAt.ports), ['v=0', 'a=candidate:1 1 udp 2130706431 192.168.88.8 42801 typ host',
+    'a=candidate:3 1 udp 1694498815 203.0.113.5 42830 typ srflx raddr 0.0.0.0 rport 42830', ''].join('\r\n'));
+  // Too late to change the code: the conflict is reported without claiming the candidate was left out.
+  const late = gatewayOnly(fakeRouter({owned: {42801: '192.168.88.13'}}));
+  await late.mapReflexive([srflx('192.168.88.8', 42801, 42801)], {onChecked: () => false});
+  assert.equal(late.status().mappings[0].candidate, undefined);
+});
+
 test('an added mapping counts only after the router confirms it targets this host', async () => {
   // The lookup before adding misses (a race, or a router that hides entries), and the router keeps its target.
   const router = fakeRouter({keepOwner: true});

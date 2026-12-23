@@ -212,8 +212,9 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
   const report = (state, extra = {}) => { last = {enabled: true, state, checkedAt: new Date(now()).toISOString(), ...extra}; };
 
   // candidates: werift local candidates; helperPorts: optional {range, lock} for discovery sockets.
+  // onChecked(ports): called once before adding mappings with external ports another mapping already owns.
   // Returns a release function and the mapped external ports.
-  async function mapReflexive(candidates, {lease = 900, helperPorts} = {}) {
+  async function mapReflexive(candidates, {lease = 900, helperPorts, onChecked} = {}) {
     if (process.env.AGENT_CHAT_UPNP === '0') { last = {enabled: false, state: 'disabled'}; return none; }
     const srflx = candidates.filter(c => c.type === 'srflx' && c.transport?.toLowerCase() === 'udp' &&
       ipv4(c.host) && c.port && c.relatedPort && (ipv4(c.relatedAddress) || WILDCARD.has(c.relatedAddress)));
@@ -240,7 +241,7 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
       } catch (e) { return e.code === 714 ? null : undefined; }
     }
     const owner = (found, base) => found.client === base ? 'this host' : `another LAN host (.${found.client.split('.').pop()})`;
-    const ports = [], added = [], mappings = [];
+    const ports = [], added = [], mappings = [], pending = [];
     for (const [i, c] of srflx.entries()) {
       const entry = {externalPort: c.port, internalPort: c.relatedPort, interface: bases[i] ? nameOf(bases[i]) : 'unknown interface'};
       if (mappings.some(m => m.externalPort === c.port)) continue;
@@ -255,10 +256,18 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
           reason: 'the router already sends this external port to another mapping, so peers cannot reach this candidate through it'});
         continue;
       }
+      pending.push({entry, c, base: bases[i]});
+    }
+    // The caller may leave these candidates out of its code (returns true); adding and verifying the rest
+    // finishes later. A conflict found only after adding is reported but the candidate was already advertised.
+    const conflicts = mappings.filter(m => m.result === 'conflict');
+    if (onChecked?.(conflicts.map(m => m.externalPort)) && conflicts.length)
+      for (const m of conflicts) m.candidate = 'left out of the invitation or join code';
+    for (const {entry, c, base} of pending) {
       try {
         await soap(g, 'AddPortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${c.port}</NewExternalPort>` +
           `<NewProtocol>UDP</NewProtocol><NewInternalPort>${c.relatedPort}</NewInternalPort>` +
-          `<NewInternalClient>${bases[i]}</NewInternalClient><NewEnabled>1</NewEnabled>` +
+          `<NewInternalClient>${base}</NewInternalClient><NewEnabled>1</NewEnabled>` +
           `<NewPortMappingDescription>agent-chat</NewPortMappingDescription><NewLeaseDuration>${lease}</NewLeaseDuration>`);
       } catch (e) {
         entry.result = 'failed';
@@ -268,12 +277,12 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
       }
       // Counted as mapped only when the router confirms it points at this ICE socket.
       const after = await lookup(c.port);
-      if (after && after.client === bases[i] && after.port === c.relatedPort) {
+      if (after && after.client === base && after.port === c.relatedPort) {
         Object.assign(entry, {result: 'mapped', internalClient: 'this host'});
         ports.push(c.port);
         added.push(c.port);
       } else if (after) {
-        Object.assign(entry, {result: 'conflict', internalClient: owner(after, bases[i]), srflxReachable: false,
+        Object.assign(entry, {result: 'conflict', internalClient: owner(after, base), srflxReachable: false,
           reason: 'the router kept or set a different target for this external port'});
       } else {
         Object.assign(entry, {result: 'unverified', reason: 'the router did not report the mapping after adding it'});
@@ -297,3 +306,14 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
 const shared = createUpnp();
 export const mapReflexive = shared.mapReflexive;
 export const upnpStatus = shared.status;
+
+// Removes server-reflexive candidates on the given external ports from an SDP, so peers are not told to use
+// a port the router sends to another host.
+export function dropReflexive(sdp, ports) {
+  if (!sdp || !ports?.length) return sdp;
+  const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+  return sdp.split(eol).filter(line => {
+    const m = /^a=candidate:\S+ \d+ udp \d+ \S+ (\d+) typ srflx\b/i.exec(line);
+    return !(m && ports.includes(Number(m[1])));
+  }).join(eol);
+}
