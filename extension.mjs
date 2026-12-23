@@ -245,7 +245,8 @@ const definitions = tools.map(({name, description, inputSchema}) => {
       timer = undefined;
       clearTimeout(recheck);
       recheck = undefined;
-      outstanding = undefined;
+      // outstanding is kept: an unsettled send can still be delivered after leave, so a rejoin must not
+      // start a second one until it settles or REPLACE_MS passes.
     }
     if (name === 'agent_chat_status' && !result.isError) {
       const data = JSON.parse(result.content[0].text);

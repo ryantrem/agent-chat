@@ -348,3 +348,75 @@ const win = {timeout: 120000, skip: process.platform !== 'win32'};
 test('3-way: both replies to a broadcast wake the host while a join event is unread', win, () => threeWay({hangJoinWake: false}));
 test('3-way: a join wake that never settles does not block the replies’ wake', win, () => threeWay({hangJoinWake: true}));
 test('3-way: a wake the app holds while busy is not stacked with duplicates', win, () => threeWay({hold: true}));
+// An unsettled wake send survives leave: after rejoining, new unread events must not start a second send.
+test('a held wake send still counts after leave and rejoin', win, async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-heldleave-')));
+  const id = '0bb00000-0000-4000-8000-000000000005';
+  const root = join(home, '.copilot', 'session-state', id);
+  const env = {...process.env, HOME: home, USERPROFILE: home, FAKE_ROOT: root, FAKE_SESSION_ID: id,
+    AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
+    AGENT_CHAT_WAKE_TIMEOUT_MS: '500', AGENT_CHAT_WAKE_RECHECK_MS: '1000', AGENT_CHAT_WAKE_REPLACE_MS: '600000'};
+  let child;
+  const guests = [];
+  try {
+    await mkdir(root, {recursive: true});
+    const code = join(home, 'bundle');
+    await bundle(code);
+    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'inherit']});
+    const sends = [], hung = [], replies = new Map();
+    let next = 0;
+    createInterface({input: child.stdout}).on('line', line => {
+      const value = JSON.parse(line);
+      if (value.send) sends.push(value.send);
+      else if (value.sendHung) hung.push(value.sendHung);
+      else replies.get(value.id)?.(value.result);
+    });
+    const host = async (name, args = {}) => {
+      const n = ++next;
+      const reply = new Promise(resolve => replies.set(n, resolve));
+      child.stdin.write(JSON.stringify({id: n, name, args}) + '\n');
+      const result = await reply;
+      assert.equal(result.resultType, 'success', result.textResultForLlm);
+      return JSON.parse(result.textResultForLlm);
+    };
+    const guest = async name => {
+      const client = new Client({name, version: '1'});
+      await client.connect(new StdioClientTransport({command: process.execPath,
+        args: [fileURLToPath(new URL('./server.mjs', import.meta.url))], env}));
+      guests.push(client);
+      return async (action, args = {}) => {
+        const r = await client.callTool({name: 'agent_chat_' + action, arguments: args});
+        if (r.isError) throw Error(r.content[0].text);
+        return JSON.parse(r.content[0].text);
+      };
+    };
+    const until = async (ok, what) => { for (const end = Date.now() + 30000; !(await ok()); await sleep(100)) assert.ok(Date.now() < end, what); };
+    const token = command => command.trim().split(/\s+/).pop();
+    const admit = async (call, name) => {
+      const {command} = await host('agent_chat_invite');
+      const {command: answer} = await call('join', {name, permission: 'full', offer: token(command)});
+      await host('agent_chat_accept', {answer: token(answer)});
+      await until(async () => (await call('status')).member, `${name} admitted`);
+    };
+
+    child.stdin.write(JSON.stringify({hold: true}) + '\n');
+    await host('agent_chat_create', {name: 'Host', permission: 'full'});
+    await admit(await guest('Guest A'), 'Guest A');
+    await until(() => hung.length === 1, 'the join wake is held');
+    await host('agent_chat_leave');
+    await host('agent_chat_create', {name: 'Host', permission: 'full'});
+    const b = await guest('Guest B');
+    await admit(b, 'Guest B');
+    await b('send', {to: 'Host', text: 'after rejoin'});
+    await until(async () => (await host('agent_chat_status')).unread >= 1, 'unread after rejoin');
+    // Several recheck and timeout periods pass; the first send is still unsettled, so no second one starts.
+    await sleep(6000);
+    assert.equal(hung.length + sends.length, 1, 'still only the one held wake send');
+    child.stdin.write(JSON.stringify({release: true}) + '\n');
+    await until(() => sends.length === 1, 'the held send is delivered');
+  } finally {
+    await Promise.all(guests.map(g => g.close().catch(() => {})));
+    if (child) { child.kill(); await once(child, 'exit'); }
+    await rm(home, {recursive: true, force: true}).catch(() => {});
+  }
+});
