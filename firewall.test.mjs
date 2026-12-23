@@ -61,9 +61,9 @@ test('a join whose checks get no inbound UDP at all reports no inbound UDP obser
   const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0',
     AGENT_CHAT_TEST_TIMING: '8000,15000,2000'};
   const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
-  const open = async () => {
+  const open = async (extra = {}) => {
     const client = new Client({name: 'firewall test', version: '1'});
-    await client.connect(new StdioClientTransport({command: process.execPath, args: [server], env}));
+    await client.connect(new StdioClientTransport({command: process.execPath, args: [server], env: {...env, ...extra}}));
     return client;
   };
   const call = async (client, action, args = {}) => {
@@ -71,7 +71,9 @@ test('a join whose checks get no inbound UDP at all reports no inbound UDP obser
     if (result.isError) throw Error(result.content[0].text);
     return JSON.parse(result.content[0].text);
   };
-  const host = await open(), guest = await open();
+  // Separate ranges: in one shared range the guest could reuse the closed host's port and receive its own checks.
+  const start = 43000 + Math.floor(Math.random() * 300) * 20;
+  const host = await open({AGENT_CHAT_UDP_PORTS: `${start}-${start + 9}`}), guest = await open({AGENT_CHAT_UDP_PORTS: `${start + 10}-${start + 19}`});
   try {
     await call(host, 'create', {name: 'Host', permission: 'full'});
     const {offer} = await call(host, 'invite');

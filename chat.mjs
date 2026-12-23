@@ -866,6 +866,9 @@ export function createChat(notify, confirmFile, sessionRoot) {
       enqueue(l);
       return {connecting: l.guest, name: l.name, invitation: l.number, queued: queue.includes(l)};
     },
+    // Local ICE ports of invitations and joins still connecting, for the firewall check.
+    pendingPorts: () => [...links].filter(l => !l.open).flatMap(l => (l.pc.iceTransports[0]?.connection?.protocols ?? [])
+      .map(p => p.localCandidate?.port).filter(Number.isInteger)),
     status, leave, detach: files.detachAdapter,
     async read(args, options = {}) {
       await files.review(options);

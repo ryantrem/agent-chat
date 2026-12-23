@@ -257,7 +257,11 @@ join. If `peer_status` returns `previousRoomLost`, mention it and its rejoin
   A rule is only a precaution for peers that cannot reach this computer first;
   do not present it as a confirmed problem. On Windows the rule is ports only:
   it allows inbound UDP on Agent Chat's ports for any program listening on
-  them, and keeps working across Copilot updates. When create, join or invite
+  them, and keeps working across Copilot updates. Agent Chat already uses those
+  ports by default on Windows, so a pending invitation or join is covered once
+  the rule exists. If `instructions` says one still connecting was created
+  before those ports applied, relay that it must be cancelled or left and
+  recreated; never cancel, leave or recreate it yourself. When create, join or invite
   `nextStep` mentions `/agent-chat firewall`, show that sentence once. If the
   check finished later, the same hint arrives once as a `Firewall check` event
   from `peer_read`; show its announcement once like other events.

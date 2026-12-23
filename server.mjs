@@ -4,7 +4,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { LEVEL_USAGE, createChat, describeLevel } from './chat.mjs';
 import { serveOwner } from './owner-ipc.mjs';
 import { inboundUdpNotObserved, notObservedText, readNetworkProfiles, ruleBlock } from './firewall.mjs';
-import { SETUP_SOURCE, configuredPorts } from './udpports.mjs';
+import { SETUP_SOURCE, configuredPorts, outsideRange, parsePortRange } from './udpports.mjs';
 import * as firewallSetup from './firewallsetup.mjs';
 import { PortServerTransport } from './worker-transport.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -137,6 +137,10 @@ function startFirewallCheck() {
 if (!isMainThread && workerData?.agentChat) setTimeout(startFirewallCheck, 10000).unref();
 async function firewall() {
   const result = await refreshFirewall();
+  // A link created before the rule's range applied keeps its sockets, which the rule then cannot reach.
+  const range = parsePortRange(result.usingRange)?.range;
+  const stale = range ? outsideRange(chat.pendingPorts(), range) : [];
+  if (stale.length) result.pendingOutsideRange = stale.length;
   return {...result, instructions: firewallSetup.instructions(result)};
 }
 // Mentioned once per process, so repeated invites stay brief. If the check is still running when create,

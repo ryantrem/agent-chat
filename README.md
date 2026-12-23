@@ -531,14 +531,18 @@ ignores local rules. When a rule is likely needed it shows:
    `Remove-NetFirewallRule -DisplayName 'Agent Chat inbound UDP'` or
    `netsh advfirewall firewall delete rule name="Agent Chat inbound UDP"`.
 
-After you run it, run `/agent-chat firewall` again. Once a read-only check
-verifies that the rule exists and matches (enabled, inbound, allow, UDP, the
-port range and network types), Agent Chat records the
-range in `~/.peer-chat/firewall.json` and uses only those ports for new
-invitations and joins, immediately and without a restart. Existing
-connections keep their ports; retry a failed connection with a fresh
-invitation. When the rule is gone, the next check forgets the range and new
-connections use random ports again.
+On Windows, Agent Chat uses ports `42800-42863` for every invitation and join
+by default, even before any rule exists, so a rule you add later also covers
+an invitation or join that is already waiting to connect. After you run the
+command, run `/agent-chat firewall` again. Once a read-only check verifies
+that the rule exists and matches (enabled, inbound, allow, UDP, the port range
+and network types), Agent Chat records the range in `~/.peer-chat/firewall.json`
+and reports it as verified, immediately and without a restart. If a pending
+invitation or join still uses ports outside the verified range (for example
+one created by an older build, or before changing `AGENT_CHAT_UDP_PORTS`), the
+check says so: cancel it or leave, then create a new invitation or join again.
+When the rule is gone, the next check forgets the record; Windows keeps the
+default range, and other platforms use random ports.
 
 No command is shown when the firewall is off for the current network type or
 an existing rule already allows the program. If Group Policy ignores local

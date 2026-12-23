@@ -71,6 +71,9 @@ test('a ports-only rule stays valid across Copilot updates; a program-scoped rul
   assert.equal(scoped.status, 'verified-program');
   assert.match(scoped.commands.powershell.add, /^Remove-NetFirewallRule -DisplayName 'Agent Chat inbound UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule .* -LocalPort 42800-42863 -Profile Public$/);
   assert.match(instructions(scoped), /works today, but it is limited to the program .*stop working after the next one/);
+  const fresh = {...assessWindows(state({rules: [ours()]}), {host}), usingRange: '42800-42863'};
+  assert.doesNotMatch(instructions(fresh), /still connecting/);
+  assert.match(instructions({...fresh, pendingOutsideRange: 1}), /still connecting was created before Agent Chat used ports 42800-42863.*create a new invitation or join again/);
   assert.match(hint(scoped), /ports-only rule/);
   // A rule for an older program path no longer admits anything: replaced, along with a hand-made legacy rule.
   const old = 'C:\\Users\\Pat\\AppData\\Local\\copilot-sdk\\cli\\1.0.120-1\\copilot.exe';
@@ -121,7 +124,8 @@ test('the range is recorded only after a read-only check verifies the rule, and 
     assert.equal((await check({platform: 'win32', run: fake.run, host, env: {}, path})).status, 'mismatch');
     assert.equal(existsSync(path), true);
     rules = [];
-    assert.equal((await check({platform: 'win32', run: fake.run, host, env: {}, path})).usingRange, null);
+    // Without a rule the record is forgotten, but Windows keeps using the default range.
+    assert.equal((await check({platform: 'win32', run: fake.run, host, env: {}, path})).usingRange, '42800-42863');
     assert.equal(existsSync(path), false);
     // AGENT_CHAT_UDP_PORTS sets the range in the command and is not recorded.
     const custom = await check({platform: 'win32', run: fake.run, host, env: {AGENT_CHAT_UDP_PORTS: '50000-50019'}, path});
@@ -189,7 +193,7 @@ test('a recorded setup range is used for new links without a restart and shown i
     await call('create', {name: 'Host', permission: 'full'});
     // Let the read-only check finish first: with no matching rule it forgets a recorded range.
     if (['win32', 'darwin'].includes(process.platform)) await call('firewall');
-    assert.equal((await call('status')).udpPorts, undefined);
+    assert.deepEqual((await call('status')).udpPorts, process.platform === 'win32' ? {range: '42800-42863', source: 'Windows default'} : undefined);
     await writeFile(join(dir, '.peer-chat', 'firewall.json'), JSON.stringify({range: `${base}-${base + 1}`}));
     await call('invite');
     const status = await call('status', {includeInvitations: true});

@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 // Optional fixed UDP port range for ICE host sockets, e.g. AGENT_CHAT_UDP_PORTS=50000-50019, so a
-// firewall rule can allow ports instead of the host program's versioned path. Unset keeps random ports.
+// firewall rule can allow ports instead of the host program's versioned path.
 export const PORTS_ENV = 'AGENT_CHAT_UDP_PORTS';
 // The executable that owns Agent Chat's ICE sockets, which the Windows firewall rule is scoped to. In the
 // desktop app the extension runs as `<versioned cli dir>\copilot.exe extension_bootstrap.mjs` and the server
@@ -16,19 +16,25 @@ const MAX_SIZE = 1000;
 // Windows dynamic range (49152+), so other programs' random ports never land in it.
 export const DEFAULT_RANGE = '42800-42863';
 export const SETUP_SOURCE = 'firewall setup';
+export const WINDOWS_DEFAULT = 'Windows default';
 export const setupPath = () => join(homedir(), '.peer-chat', 'firewall.json');
 
 // The range for new ICE sockets: AGENT_CHAT_UDP_PORTS wins, then the range recorded by the Windows
-// firewall setup, otherwise undefined (random ports). Read on every new link so setup or removal
+// firewall setup, then DEFAULT_RANGE on Windows even before any setup, so a rule added later also covers
+// sockets that already exist (a pending invite or join). Other platforms otherwise use random ports. Read on every new link so setup or removal
 // applies without a restart, in every Agent Chat process for this user.
-export function configuredPorts(env = process.env, path = setupPath()) {
+export function configuredPorts(env = process.env, path = setupPath(), platform = process.platform) {
   const fromEnv = parsePortRange(env[PORTS_ENV]);
   if (fromEnv) return {...fromEnv, source: PORTS_ENV};
   let saved, program;
   try { const data = JSON.parse(readFileSync(path, 'utf8')); saved = parsePortRange(data.range); program = data.program; } catch {}
   // program: set only for an older rule scoped to the host executable, which a Copilot update makes stop matching.
   if (saved?.range) return {...saved, source: SETUP_SOURCE, ...(typeof program === 'string' && {program})};
+  if (platform === 'win32') return {...parsePortRange(DEFAULT_RANGE), source: WINDOWS_DEFAULT};
 }
+
+// Local ports of links still connecting that lie outside range: a firewall rule for range cannot reach them.
+export const outsideRange = (ports, [min, max]) => ports.filter(p => p < min || p > max);
 
 // Returns {range: [min, max], label} when set and valid, {error} when invalid, or undefined when unset.
 export function parsePortRange(value) {

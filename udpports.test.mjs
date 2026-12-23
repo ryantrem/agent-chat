@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { writeFile } from 'node:fs/promises';
-import { configuredPorts, parsePortRange } from './udpports.mjs';
+import { configuredPorts, outsideRange, parsePortRange } from './udpports.mjs';
 
 test('the port range is optional and validated', () => {
   assert.equal(parsePortRange(undefined), undefined);
@@ -23,13 +23,20 @@ test('AGENT_CHAT_UDP_PORTS wins over the firewall setup range, which applies wit
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-setup-')));
   const path = join(dir, 'firewall.json');
   try {
-    assert.equal(configuredPorts({}, path), undefined);
+    assert.equal(configuredPorts({}, path, 'linux'), undefined);
     await writeFile(path, JSON.stringify({range: '42800-42863'}));
-    assert.deepEqual(configuredPorts({}, path), {range: [42800, 42863], label: '42800-42863', source: 'firewall setup'});
+    assert.deepEqual(configuredPorts({}, path, 'linux'), {range: [42800, 42863], label: '42800-42863', source: 'firewall setup'});
     assert.equal(configuredPorts({AGENT_CHAT_UDP_PORTS: '50000-50019'}, path).source, 'AGENT_CHAT_UDP_PORTS');
     await writeFile(path, '{"range":"80"}');
-    assert.equal(configuredPorts({}, path), undefined, 'an invalid saved range falls back to random ports');
+    assert.equal(configuredPorts({}, path, 'linux'), undefined, 'an invalid saved range falls back to random ports');
   } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test('Windows uses the default range before any firewall setup, so a later rule covers existing sockets', async () => {
+  const path = join(tmpdir(), 'agent-chat-no-such-dir', 'firewall.json');
+  assert.deepEqual(configuredPorts({}, path, 'win32'), {range: [42800, 42863], label: '42800-42863', source: 'Windows default'});
+  assert.equal(configuredPorts({AGENT_CHAT_UDP_PORTS: '50000-50019'}, path, 'win32').source, 'AGENT_CHAT_UDP_PORTS');
+  assert.deepEqual(outsideRange([42800, 53363, 42863, 1], [42800, 42863]), [53363, 1]);
 });
 async function peer(env) {
   const client = new Client({name: 'udp ports test', version: '1'});
@@ -60,7 +67,8 @@ test('ICE sockets bind inside the range, peers still connect, and exhaustion fai
     assert.deepEqual(status.udpPorts, {range: hostRange, source: 'AGENT_CHAT_UDP_PORTS'});
     assert.match(status.statusMarkdown, new RegExp(`\\*\\*UDP ports:\\*\\* ${hostRange}`));
     await plain.call('create', {name: 'Plain', permission: 'full'});
-    assert.equal((await plain.call('status')).udpPorts, undefined, 'unset keeps default behavior');
+    assert.deepEqual((await plain.call('status')).udpPorts, process.platform === 'win32'
+      ? {range: '42800-42863', source: 'Windows default'} : undefined, 'unset: Windows default range, random elsewhere');
 
     const {offer} = await host.call('invite');
     const {answer} = await guest.call('join', {name: 'Guest', offer, permission: 'full'});
@@ -73,6 +81,21 @@ test('ICE sockets bind inside the range, peers still connect, and exhaustion fai
     const guestPeer = (await guest.call('status')).peers.find(p => p.member);
     assert.ok(hostPeer.rawUdp.length && inRange(hostPeer, [start, start + 9]), JSON.stringify(hostPeer.rawUdp));
     assert.ok(guestPeer.rawUdp.length && inRange(guestPeer, [start + 10, start + 19]), JSON.stringify(guestPeer.rawUdp));
+
+    if (process.platform === 'win32') {
+      // Two processes share the Windows default range and still connect, with sockets inside it.
+      const other = await peer(base);
+      peers.push(other);
+      const {offer: o2} = await plain.call('invite');
+      const {answer: a2} = await other.call('join', {name: 'Other', offer: o2, permission: 'full'});
+      await plain.call('accept', {answer: a2});
+      for (const end = Date.now() + 60000; !(await connected(plain) && await connected(other)); await sleep(200))
+        assert.ok(Date.now() < end, 'default-range members connect');
+      for (const p of [plain, other]) {
+        const link = (await p.call('status')).peers.find(x => x.member);
+        assert.ok(link.rawUdp.length && inRange(link, [42800, 42863]), JSON.stringify(link.rawUdp));
+      }
+    }
 
     // A two-port range runs out after a few invitations (one socket per interface address).
     const tight = await peer({...base, AGENT_CHAT_UDP_PORTS: `${start + 25}-${start + 26}`});

@@ -160,7 +160,8 @@ export async function check({platform = process.platform, run, host = socketOwne
   const {code, stdout} = await (run ?? powershell)(READ, {env: {AGENT_CHAT_HOST: host}});
   if (code !== 0) throw Error('Could not read Windows Defender Firewall settings');
   const result = assessWindows(parseWindows(stdout), {host, range: (fromEnv ?? parsePortRange(DEFAULT_RANGE)).label});
-  const recorded = configuredPorts({}, path);
+  // Only the recorded setup range, not the Windows default, decides whether firewall.json needs writing.
+  const recorded = configuredPorts({}, path, 'none');
   if (['verified', 'verified-program'].includes(result.status) && !fromEnv) {
     // program is recorded only for an older program-scoped rule, which an update makes stop matching.
     const program = result.status === 'verified-program' ? host : undefined;
@@ -169,7 +170,7 @@ export async function check({platform = process.platform, run, host = socketOwne
       writeFileSync(path, JSON.stringify({range: result.range, rule: RULE, ...(program && {program})}) + '\n');
     }
   } else if (!result.rule && recorded?.source === SETUP_SOURCE) rmSync(path, {force: true});
-  return {...result, usingRange: configuredPorts(env, path)?.label ?? null};
+  return {...result, usingRange: configuredPorts(env, path, platform)?.label ?? null};
 }
 
 const fence = (lang, text) => `\`\`\`${lang}\n${text}\n\`\`\``;
@@ -178,6 +179,11 @@ const ADMIN_PS = 'Open **Windows PowerShell** as administrator: Start menu, type
 
 // The text shown for /agent-chat firewall. Commands are literal and complete; Agent Chat never runs them.
 export function instructions(r) {
+  const text = instructionLines(r);
+  if (!r.pendingOutsideRange) return text;
+  return text + '\n\n' + (`An invitation or join that is still connecting was created before Agent Chat used ports ${r.usingRange}, so this rule does not cover it. Cancel it (/agent-chat cancel) or leave, then create a new invitation or join again.`);
+}
+function instructionLines(r) {
   const head = '💬 **Agent Chat firewall check** (read-only; Agent Chat never changes firewall settings)';
   const lines = [head];
   if (r.platform === 'win32') {
