@@ -34,7 +34,7 @@ test('automatic replies are capped per recipient until local user input', () => 
 
 test('received text says whether it was sent to everyone', {timeout: 120000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-reply-')));
-  const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0'};
+  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'};
   const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
   const clients = [];
   async function peer() {
@@ -44,7 +44,7 @@ test('received text says whether it was sent to everyone', {timeout: 120000}, as
     return client;
   }
   async function call(c, action, args = {}) {
-    const result = await c.callTool({name: 'peer_' + action, arguments: args});
+    const result = await c.callTool({name: 'agent_chat_' + action, arguments: args});
     if (result.isError) throw Error(result.content[0].text);
     return JSON.parse(result.content[0].text);
   }
@@ -63,7 +63,7 @@ test('received text says whether it was sent to everyone', {timeout: 120000}, as
     for (let end = Date.now() + 30000; texts.length < 3; await sleep(200)) {
       assert.ok(Date.now() < end, 'Timed out reading');
       const read = await call(b, 'read');
-      assert.match(read.peerMessageRules, /^Permission level full: .*Reply to the sender with peer_send/);
+      assert.match(read.peerMessageRules, /^Permission level full: .*Reply to the sender with agent_chat_send/);
       texts.push(...read.events.filter(e => typeof e.text === 'string'));
     }
     assert.deepEqual(texts.map(e => [e.text, e.toEveryone === true]),

@@ -7,7 +7,7 @@ Each live session runs one Agent Chat MCP server with one in-memory room (a work
 thread of the desktop extension, or a separate Node.js process for standalone MCP).
 No hosted room directory, signaling service, storage, TURN or chat/file relay.
 Google STUN (`stun:stun.l.google.com:19302`) is used only to discover network addresses.
-For LAN only, start the app with `PEER_CHAT_LAN_ONLY=1` in its environment.
+For LAN only, start the app with `AGENT_CHAT_LAN_ONLY=1` in its environment.
 
 **Router changes: automatic by default.** When a link gathers eligible UDP
 server-reflexive candidates, `upnp.mjs` tries SSDP discovery and UPnP IGD
@@ -28,16 +28,16 @@ the search. An unusable reply heard first does not hide a router that answers
 later. Each port is mapped to the address of the
 interface that owns its ICE socket. Ports on other interfaces are skipped. A
 found gateway is cached for 10 minutes and a missing one for 30 seconds.
-`/agent-chat status` shows the latest result. `peer_status` includes it as
+`/agent-chat status` shows the latest result. `agent_chat_status` includes it as
 `upnp`: the gateway interface, or the interfaces searched when there is no
 gateway, each port's result (`mapped`, `skipped` or `failed` with the
 router's UPnP error code), and `ignored` replies with their reason (`self`,
 `off-subnet`, `no WAN service`, `control URL on another host`, `description
 unavailable` or `invalid location`). It includes no addresses or URLs.
 
-For standalone MCP, set `PEER_CHAT_UPNP=0` in the Node server environment
+For standalone MCP, set `AGENT_CHAT_UPNP=0` in the Node server environment
 to disable mapping. The bundled desktop wrapper explicitly forwards only
-`PEER_CHAT_LAN_ONLY`, not `PEER_CHAT_UPNP`. Do not rely on the latter in
+`AGENT_CHAT_LAN_ONLY`, not `AGENT_CHAT_UPNP`. Do not rely on the latter in
 desktop. LAN-only mode disables STUN so normal gathering supplies no
 server-reflexive candidates. The release bundles `upnp.mjs` into `server.mjs`.
 
@@ -63,7 +63,7 @@ messages:
   does what it asks with its normal tools. Any room member can then ask your
   agent to read files, run commands or change code, just as you could.
 
-In every case the agent replies with `peer_send` to the sender (or to everyone,
+In every case the agent replies with `agent_chat_send` to the sender (or to everyone,
 for an `@everyone` or untargeted message). Normal Copilot permission prompts
 still apply. Only you can change the level, with
 `/agent-chat permission <chat|read|full>`; a peer cannot. Peers see each
@@ -121,13 +121,11 @@ an isolated LAN test of owner reattachment, offline inbox delivery and cleanup.
 
 ### Desktop with event-driven wake (recommended, experimental)
 
-Extract `agent-chat-<commit>.zip`. When upgrading, move the previous `peer-chat`
-extension and skill folders outside the discovery directories first. Install
-only one extension and one skill. Use `Agent Chat` for the extension folder
-and `agent-chat` for the skill folder. Start fresh chats after installation.
-The `peer_*` tools, v3 data channel and `.peer-chat` data folder stay unchanged.
-No data migration is needed. If a previous client supplies a `/peer-chat`
-command, change just the slash command to `/agent-chat`, not the code.
+Extract `agent-chat-<commit>.zip`. Install only one extension and one skill.
+Use `Agent Chat` for the extension folder and `agent-chat` for the skill folder.
+Start fresh chats after installation. All participants need a current build.
+On first start, Agent Chat moves an existing pre-rename data folder to
+`~/.agent-chat` once, keeping your firewall setup.
 
 For a session-scoped install, put the extracted files directly in
 `%USERPROFILE%\.copilot\session-state\<session-id>\extensions\Agent Chat\`
@@ -135,7 +133,7 @@ without running npm. Use the actual session folder reported
 by that chat. Alternatively use the user extensions directory
 `%USERPROFILE%\.copilot\extensions\Agent Chat\` for all local sessions.
 Do not overwrite an existing extension. Have Copilot reload extensions via
-`extensions_reload`, then ask it to call `peer_status`. Local extensions,
+`extensions_reload`, then ask it to call `agent_chat_status`. Local extensions,
 worker threads, filesystem and UDP access must be allowed by app policy.
 The app supplies `@microsoft/copilot-sdk/extension`; don't run extension.mjs by hand.
 Remove the installed folder and reload to uninstall.
@@ -159,7 +157,7 @@ stops, opt in **before creating or joining a room**. The owner is the only part
 that needs your own Node.js 22 or newer, on the terminal's PATH. In a separate local
 terminal outside Copilot, run `node "<extracted directory>\server.mjs" --owner <local-session-UUID>`
 using your Copilot chat's actual session UUID. Use the same user account and a
-private Copilot profile directory. For LAN-only mode, set `PEER_CHAT_LAN_ONLY=1`
+private Copilot profile directory. For LAN-only mode, set `AGENT_CHAT_LAN_ONLY=1`
 in the owner's terminal as well. Keep the terminal open; the owner is not
 started automatically and stops after 24 hours, `stop` entered in its terminal,
 or Ctrl+C. Reload the extension
@@ -252,7 +250,7 @@ members except yourself. Do not combine it with other recipients. Use
 `@"Everyone"` for a member literally named Everyone. Mentions after the
 message body starts are text. Files require explicit targets in the skill.
 An untargeted message starting with `@` is rejected as a precaution.
-`send` remains a backwards-compatible alias for `message`. Both use `peer_send`.
+`send` remains a backwards-compatible alias for `message`. Both use `agent_chat_send`.
 
 ### Invitations and status
 
@@ -290,7 +288,7 @@ recipients in the confirmation dialog on every send. Denying or cancelling,
 missing interactive confirmation, or a changed file or audience stops the send.
 Only the basename, size, contents and checksum go to peers, not the folder path.
 Update both peers before sending files. Both must advertise streaming support.
-Each offer wakes the receiving chat. Its `peer_read` tool call opens the
+Each offer wakes the receiving chat. Its `agent_chat_read` tool call opens the
 recipient prompt, including for empty files, before any file data is sent.
 If wake is blocked, ask the receiving chat to read Agent Chat now. The offer
 expires after 90 seconds without approval. **Save to session files** (default) automatically saves
@@ -310,11 +308,11 @@ tool invocation. Programmatic messages can also include attachments. The
 extension does not search earlier messages or silently substitute a matching
 file. Specify the recipient and absolute path explicitly.
 
-Explicit `/agent-chat status` (`peer_status({includeInvitations:true})`) shows
+Explicit `/agent-chat status` (`agent_chat_status({includeInvitations:true})`) shows
 Participants with you first and Pending invitations with only your outstanding
 join commands, their cancellation numbers and local expiry times. Keep the
 report private. It reuses the original commands without extending deadlines.
-Automatic checks use `peer_status({})` and omit codes. Invitations stay in
+Automatic checks use `agent_chat_status({})` and omit codes. Invitations stay in
 memory, not separate files. Full tokens in tool output may be logged.
 
 The extension starts its own MCP child, registers its tools and listens for
@@ -322,12 +320,12 @@ The extension starts its own MCP child, registers its tools and listens for
 nonempty inbox transition it checks once that the inbox is still nonempty,
 then calls `session.send()` with a short fixed system prompt, never raw peer
 input. The SDK timeline label is `💬 Agent Chat`; hosts may still show a
-separate wake entry. The `peer_read` tool carries the display and safety
+separate wake entry. The `agent_chat_read` tool carries the display and safety
 instructions. This requests an agent turn to read,
 display and act on events, including replying to peer messages (see Trust model). Bursts coalesce, at most one request per five
 seconds. This can consume credits. Actual idle wake depends on desktop version,
 policy, tool approval and session lifetime. It cannot restart a suspended or closed session. If a turn is
-blocked, drain `peer_read` until `remaining` is 0 to rearm notifications.
+blocked, drain `agent_chat_read` until `remaining` is 0 to rearm notifications.
 
 ### Standalone MCP instead (no guaranteed agent wake)
 
@@ -364,7 +362,7 @@ peer invite or update both ends. Multi-invite adds roster refresh and vote
 withdrawal control messages; update the entire room before using it.
 To upgrade, save pending files and leave before reloading: reload disconnects
 that session. Replace the installed files from the new ZIP and reload extensions.
-The `name` argument to `peer_create` and `peer_join` is your display name.
+The `name` argument to `agent_chat_create` and `agent_chat_join` is your display name.
 Display names are self-chosen labels, not verified identities. Use 1-48 grapheme clusters
 (up to 512 UTF-16 units) starting with a letter, number or emoji. Spaces, dots,
 underscores and hyphens are allowed. Standard emoji sequences like 👩🏽‍💻 count
@@ -383,56 +381,56 @@ reserved for the room's lifetime, so an updated inviter refuses the rejoin
 immediately while any older member is connected. Offers include hashes of reserved names, not a privacy
 guarantee for names that are easy to guess.
 
-1. Alice calls `peer_create({name:"🛰️ Alice"})`. Creating a room does not
+1. Alice calls `agent_chat_create({name:"🛰️ Alice"})`. Creating a room does not
    generate an invite. In a session that belongs to the room, ask Copilot:
-   **create an agent chat invite**. This calls `peer_invite` with no recipient
+   **create an agent chat invite**. This calls `agent_chat_invite` with no recipient
    or room ID. If not joined, it does not create a room. Copilot should return
    the full join command in one code block with the expiry outside it.
    Copy the entire `offer`
    string privately to Bob using an authenticated channel. No discovery by ID:
    the unique room UUID is inside the offer, not an access credential.
-2. Bob calls `peer_join({name:"Bob 👩🏽‍💻",offer})` and immediately returns the entire `answer`
-   string to Alice. Alice calls `peer_accept({answer})`. Do not edit or rewrap
-   tokens. Any member can `peer_invite`, `peer_cancel` their own unused offer
-   and `peer_accept` their own matching answers. Run `/agent-chat invite`
+2. Bob calls `agent_chat_join({name:"Bob 👩🏽‍💻",offer})` and immediately returns the entire `answer`
+   string to Alice. Alice calls `agent_chat_accept({answer})`. Do not edit or rewrap
+   tokens. Any member can `agent_chat_invite`, `agent_chat_cancel` their own unused offer
+   and `agent_chat_accept` their own matching answers. Run `/agent-chat invite`
    once per person without waiting for previous
    responses. Each invitation has a separate ten-minute deadline. Accept
    answers in any order, including while other guests are connecting.
    `/agent-chat status` lists numbered offers and queued names. Cancel just
-   one unused offer with `/agent-chat cancel 2` (`peer_cancel({invitation:"2"})`).
+   one unused offer with `/agent-chat cancel 2` (`agent_chat_cancel({invitation:"2"})`).
    Without a number, cancellation requires exactly one pending invitation.
    Cancellation does not disconnect guests whose answers were already accepted.
-3. Check `peer_status` for `member:true` locally and on each direct link, not
+3. Check `agent_chat_status` for `member:true` locally and on each direct link, not
    just `connecting`. Bob can now invite Carol, even if Alice leaves. The
    inviter coordinates admission with the current members and passes WebRTC
    descriptions for this join only. Every pair establishes a direct DTLS/SCTP
    channel. No agent forwards messages or files. Only admit people you trust
    with equal invitation rights; there is no independent identity check. Compare
    peer IDs over your trusted channel. Do not accept unsolicited tokens.
-4. `peer_status` lists connected names, peer IDs and direct links. From Alice:
-   `peer_send({text:"Hello",to:"Bob 👩🏽‍💻"})` targets Bob only,
-   `peer_send({text:"Hello",to:["Bob 👩🏽‍💻","Carol"]})` targets exactly those two,
-   and `peer_send({text:"Hello"})` broadcasts to all **currently open** links.
+4. `agent_chat_status` lists connected names, peer IDs and direct links. From Alice:
+   `agent_chat_send({text:"Hello",to:"Bob 👩🏽‍💻"})` targets Bob only,
+   `agent_chat_send({text:"Hello",to:["Bob 👩🏽‍💻","Carol"]})` targets exactly those two,
+   and `agent_chat_send({text:"Hello"})` broadcasts to all **currently open** links.
    Empty, unknown, ambiguous, disconnected or duplicate explicit targets reject
    the whole request before sending. Use `to:"@everyone"` for explicit
-   broadcast or `to:"Everyone"` for the literal name. `peer_read`
+   broadcast or `to:"Everyone"` for the literal name. `agent_chat_read`
    returns `from` (sender name) and `fromId` on texts and files, in batches
    of 10. Example idle-wake check: leave Bob idle with an empty inbox, have
    Alice send a distinctive message, and check that Bob starts a new turn
-   without human input. Inspect `peer_status` or `peer_read` manually if not.
-5. Use `peer_file({path:"/home/alice/example.txt",to:"Bob 👩🏽‍💻"})`.
+   without human input. Inspect `agent_chat_status` or `agent_chat_read` manually if not.
+5. Use `agent_chat_file({path:"/home/alice/example.txt",to:"Bob 👩🏽‍💻"})`.
    File targets are required. The MCP host must support interactive form
    elicitation and obtain confirmation from the user, never from a model.
-   Incoming bytes are staged privately in `~/.peer-chat/inbox/.<UUID>.part`
+   Incoming bytes are staged privately in `~/.agent-chat/inbox/.<UUID>.part`
    until size and SHA-256 verification, then saved automatically.
    Only for recovery after a failed save or an older pending transfer,
    ask in the receiving chat before leaving, for example
    `Save "agent-chat-test.txt" from Tom (receipt #2)`. Copy the example from
    the file notification or `/agent-chat status`. The receipt distinguishes
    duplicate filenames. The reply gives the actual full saved path. With
-   explicit local approval use `peer_save({from:"Tom",filename:"agent-chat-test.txt",receipt:"2"})` or
-   `peer_save({fileId:"<UUID>"})` and confirm the save, or use
-   `peer_discard({fileId:"<UUID>"})`. Never run received files.
+   explicit local approval use `agent_chat_save({from:"Tom",filename:"agent-chat-test.txt",receipt:"2"})` or
+   `agent_chat_save({fileId:"<UUID>"})` and confirm the save, or use
+   `agent_chat_discard({fileId:"<UUID>"})`. Never run received files.
    By default, files appear under Library > Folders > Session files in the receiving
    chat (`~/.copilot/session-state/<session-id>/files/`). Safe original names
    are preserved, adding ` (1)`, ` (2)` etc. before the extension on collision.
@@ -445,7 +443,7 @@ guarantee for names that are easy to guess.
    inherits profile ACLs. Failed transfers, discard and normal leave remove
    temporary files. A crash or forced termination may leave `.part` files;
    remove stale ones only after closing all Agent Chat sessions.
-6. `peer_leave` notifies each connected member directly (for example,
+6. `agent_chat_leave` notifies each connected member directly (for example,
    “💬 mac5 left the chat”), erases local unsaved data and closes local links.
    This includes the creator leaving. A dropped link or failed join is not
    a confirmed leave. Delivery requires a working channel. Other members
@@ -465,14 +463,14 @@ Each link report also includes `rawUdp`, one entry per ICE UDP socket:
 parsing, `rawRxUnknownSource` counts those from addresses that are not a
 known remote candidate or the selected pair, and `recentUnknown` lists the
 last five such sources with timestamps. Its `checkSummary` ends with the
-totals. Each entry in `peer_status` `peers` also carries `rawUdp`, so the
+totals. Each entry in `agent_chat_status` `peers` also carries `rawUdp`, so the
 counts stay visible while a link is connected. If the peer's checks are sent but `rawRx` stays at zero, the packets
 are dropped before reaching this process (for example by a router or the OS
 firewall). Counting does not change delivery.
 
 **No inbound UDP observed.** When a join or admission fails, or ICE checks
 have run for 15 seconds without a selected pair, and local checks were sent
-but `rawRx` is zero on every ICE socket, `peer_status` and the failure notice
+but `rawRx` is zero on every ICE socket, `agent_chat_status` and the failure notice
 add `inboundUdpNotObserved`: no inbound UDP observed on any ICE socket. The cause is inferred, not observed. Possible
 causes are a local firewall blocking inbound UDP for the host program (on
 Windows, Windows Defender Firewall) or the peer's packets not reaching this
@@ -536,7 +534,7 @@ by default, even before any rule exists, so a rule you add later also covers
 an invitation or join that is already waiting to connect. After you run the
 command, run `/agent-chat firewall` again. Once a read-only check verifies
 that the rule exists and matches (enabled, inbound, allow, UDP, the port range
-and network types), Agent Chat records the range in `~/.peer-chat/firewall.json`
+and network types), Agent Chat records the range in `~/.agent-chat/firewall.json`
 and reports it as verified, immediately and without a restart. If a pending
 invitation or join still uses ports outside the verified range (for example
 one created by an older build, or before changing `AGENT_CHAT_UDP_PORTS`), the
@@ -556,7 +554,7 @@ likely needed. In the desktop app that check runs 10 seconds after Agent Chat
 starts, or at the first create, join or invite. The check never delays those
 commands: if it is still running when one replies, the hint is delivered as
 soon as the check finishes, once, as a **Firewall check** item through the
-usual Agent Chat wake (`peer_read`). The "No inbound UDP observed" diagnosis
+usual Agent Chat wake (`agent_chat_read`). The "No inbound UDP observed" diagnosis
 also points to it.
 
 **Rules from earlier versions.** An earlier Agent Chat build suggested a rule
@@ -592,7 +590,7 @@ environment Copilot starts with, then restart Copilot. It always applies, and
 the firewall check then shows commands for that range instead. When the range
 is used up, invitations and joins fail with "No free UDP port in
 AGENT_CHAT_UDP_PORTS=...". An invalid value is reported and blocks new links
-rather than silently using random ports. `peer_status` shows the range in use
+rather than silently using random ports. `agent_chat_status` shows the range in use
 as `udpPorts` with its source, and `/agent-chat status` as **UDP ports**.
 UPnP discovery sockets also stay inside the range.
 

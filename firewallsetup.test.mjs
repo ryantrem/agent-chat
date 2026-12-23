@@ -107,7 +107,7 @@ test('no command when the firewall is off, policy ignores local rules, or a rule
 
 test('the range is recorded only after a read-only check verifies the rule, and forgotten when the rule is gone', async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-fwcheck-')));
-  const path = join(dir, '.peer-chat', 'firewall.json');
+  const path = join(dir, '.agent-chat', 'firewall.json');
   let rules = [];
   const fake = fakeRead(() => ({rules}));
   try {
@@ -178,14 +178,14 @@ test('the shown PowerShell parses without running it, and the real read-only che
 test('a recorded setup range is used for new links without a restart and shown in status', {timeout: 60000}, async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-fwrange-')));
   const base = 42000 + Math.floor(Math.random() * 400) * 2;
-  await mkdir(join(dir, '.peer-chat'), {recursive: true});
+  await mkdir(join(dir, '.agent-chat'), {recursive: true});
   const client = new Client({name: 'firewall test', version: '1'});
   await client.connect(new StdioClientTransport({command: process.execPath, args: [fileURLToPath(new URL('./server.mjs', import.meta.url))],
     // A simulated check, so the real one (which forgets the range when no rule exists here) cannot race the test.
-    env: {...process.env, HOME: dir, USERPROFILE: dir, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
+    env: {...process.env, HOME: dir, USERPROFILE: dir, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
       AGENT_CHAT_TEST_FIREWALL: JSON.stringify({state: {platform: 'win32', status: 'off'}})}}));
   const call = async (action, args = {}) => {
-    const r = await client.callTool({name: 'peer_' + action, arguments: args});
+    const r = await client.callTool({name: 'agent_chat_' + action, arguments: args});
     if (r.isError) throw Error(r.content[0].text);
     return JSON.parse(r.content[0].text);
   };
@@ -194,7 +194,7 @@ test('a recorded setup range is used for new links without a restart and shown i
     // Let the read-only check finish first: with no matching rule it forgets a recorded range.
     if (['win32', 'darwin'].includes(process.platform)) await call('firewall');
     assert.deepEqual((await call('status')).udpPorts, process.platform === 'win32' ? {range: '42800-42863', source: 'Windows default'} : undefined);
-    await writeFile(join(dir, '.peer-chat', 'firewall.json'), JSON.stringify({range: `${base}-${base + 1}`}));
+    await writeFile(join(dir, '.agent-chat', 'firewall.json'), JSON.stringify({range: `${base}-${base + 1}`}));
     await call('invite');
     const status = await call('status', {includeInvitations: true});
     assert.deepEqual(status.udpPorts, {range: `${base}-${base + 1}`, source: 'firewall setup'});
@@ -207,7 +207,7 @@ test('a recorded setup range is used for new links without a restart and shown i
   }
 });
 
-test('a firewall hint missed by a fast create is delivered once through peer_read, and an early check is shown inline', {timeout: 60000}, async () => {
+test('a firewall hint missed by a fast create is delivered once through agent_chat_read, and an early check is shown inline', {timeout: 60000}, async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-hint-')));
   const state = {platform: 'win32', status: 'recommended'};
   const open = async delayMs => {
@@ -215,10 +215,10 @@ test('a firewall hint missed by a fast create is delivered once through peer_rea
     const notices = [];
     client.fallbackNotificationHandler = async n => { if (n.method === 'notifications/message') notices.push(n.params.data); };
     await client.connect(new StdioClientTransport({command: process.execPath, args: [fileURLToPath(new URL('./server.mjs', import.meta.url))],
-      env: {...process.env, HOME: dir, USERPROFILE: dir, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
+      env: {...process.env, HOME: dir, USERPROFILE: dir, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
         AGENT_CHAT_TEST_FIREWALL: JSON.stringify({delayMs, state})}}));
     const call = async (action, args = {}) => {
-      const r = await client.callTool({name: 'peer_' + action, arguments: args});
+      const r = await client.callTool({name: 'agent_chat_' + action, arguments: args});
       if (r.isError) throw Error(r.content[0].text);
       return JSON.parse(r.content[0].text);
     };

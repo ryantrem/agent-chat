@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { dataRoot } from './datadir.mjs';
 
 // Optional fixed UDP port range for ICE host sockets, e.g. AGENT_CHAT_UDP_PORTS=50000-50019, so a
 // firewall rule can allow ports instead of the host program's versioned path.
@@ -17,7 +18,7 @@ const MAX_SIZE = 1000;
 export const DEFAULT_RANGE = '42800-42863';
 export const SETUP_SOURCE = 'firewall setup';
 export const WINDOWS_DEFAULT = 'Windows default';
-export const setupPath = () => join(homedir(), '.peer-chat', 'firewall.json');
+export const setupPath = () => join(dataRoot(), 'firewall.json');
 
 // The range for new ICE sockets: AGENT_CHAT_UDP_PORTS wins, then the range recorded by the Windows
 // firewall setup, then DEFAULT_RANGE on Windows even before any setup, so a rule added later also covers

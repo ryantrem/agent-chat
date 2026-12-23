@@ -18,7 +18,7 @@ test('independent owner retains direct identity and unread events after adapter 
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-owner-')));
   const id = '0aa00000-0000-4000-8000-000000000001';
   const root = join(home, '.copilot', 'session-state', id);
-  const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0'};
+  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'};
   const clients = [];
   let owner, stopped;
   async function connect(transport) {
@@ -28,7 +28,7 @@ test('independent owner retains direct identity and unread events after adapter 
     return client;
   }
   async function call(client, action, args = {}) {
-    const result = await client.callTool({name: 'peer_' + action, arguments: args});
+    const result = await client.callTool({name: 'agent_chat_' + action, arguments: args});
     assert.ok(!result.isError, result.content[0].text);
     return JSON.parse(result.content[0].text);
   }

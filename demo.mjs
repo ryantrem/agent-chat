@@ -87,10 +87,10 @@ async function start(name, home = join(dir, name)) {
   });
   await client.connect(new StdioClientTransport({
     command: process.execPath, args: [fileURLToPath(new URL('./server.mjs', import.meta.url))],
-    env: {PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0', USERPROFILE: home, HOME: home}
+    env: {AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', USERPROFILE: home, HOME: home}
   }));
   async function call(action, args = {}) {
-    const r = await client.callTool({name: 'peer_' + action, arguments: args});
+    const r = await client.callTool({name: 'agent_chat_' + action, arguments: args});
     if (r.isError) throw Error(r.content[0].text);
     return JSON.parse(r.content[0].text);
   }
@@ -117,7 +117,7 @@ async function start(name, home = join(dir, name)) {
     }
   }
   async function reject(action, args, expected) {
-    const r = await client.callTool({name: 'peer_' + action, arguments: args});
+    const r = await client.callTool({name: 'agent_chat_' + action, arguments: args});
     if (!r.isError) throw Error(`Unexpectedly accepted ${action}`);
     if (expected && !r.content[0].text.includes(expected)) throw Error(r.content[0].text);
   }

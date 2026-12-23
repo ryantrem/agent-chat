@@ -9,13 +9,13 @@ test('worker-thread servers connect directly and exchange a message', {timeout: 
   const peers = [];
   async function peer() {
     const transport = new WorkerClientTransport(new URL('./server.mjs', import.meta.url), {
-      workerData: {agentChat: true}, env: {...process.env, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0'}
+      workerData: {agentChat: true}, env: {...process.env, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'}
     });
     const client = new Client({name: 'worker test', version: '1'});
     await client.connect(transport);
     peers.push({client, transport});
     return async (action, args = {}) => {
-      const result = await client.callTool({name: 'peer_' + action, arguments: args});
+      const result = await client.callTool({name: 'agent_chat_' + action, arguments: args});
       if (result.isError) throw Error(result.content[0].text);
       return JSON.parse(result.content[0].text);
     };

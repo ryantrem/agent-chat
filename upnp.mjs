@@ -134,7 +134,7 @@ async function readCapped(res, limit = 262144) {
 export function createUpnp({interfaces = localInterfaces, find = search, fetch: request = fetch, route = routeSource,
   now = Date.now, positiveTtl = 600000, negativeTtl = 30000} = {}) {
   let cache, inflight;
-  let last = {enabled: process.env.PEER_CHAT_UPNP !== '0', state: 'not attempted'};
+  let last = {enabled: process.env.AGENT_CHAT_UPNP !== '0', state: 'not attempted'};
 
   // A gateway must be a different host on the receiving interface's subnet, with a WAN control URL on that host.
   // Returns {gateway} or {ignored: reason}; reasons never include addresses or URLs.
@@ -214,7 +214,7 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
   // candidates: werift local candidates; helperPorts: optional {range, lock} for discovery sockets.
   // Returns a release function and the mapped external ports.
   async function mapReflexive(candidates, {lease = 900, helperPorts} = {}) {
-    if (process.env.PEER_CHAT_UPNP === '0') { last = {enabled: false, state: 'disabled'}; return none; }
+    if (process.env.AGENT_CHAT_UPNP === '0') { last = {enabled: false, state: 'disabled'}; return none; }
     const srflx = candidates.filter(c => c.type === 'srflx' && c.transport?.toLowerCase() === 'udp' &&
       ipv4(c.host) && c.port && c.relatedPort && (ipv4(c.relatedAddress) || WILDCARD.has(c.relatedAddress)));
     if (!srflx.length) { report('no server-reflexive candidate'); return none; }

@@ -67,7 +67,7 @@ test('connected peers keep reporting raw UDP counts in status', {timeout: 120000
   const { join } = await import('node:path');
   const { fileURLToPath } = await import('node:url');
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-rawrx-')));
-  const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0'};
+  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'};
   const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
   const clients = [];
   const open = async () => {
@@ -77,7 +77,7 @@ test('connected peers keep reporting raw UDP counts in status', {timeout: 120000
     return c;
   };
   const call = async (c, action, args = {}) => {
-    const r = await c.callTool({name: 'peer_' + action, arguments: args});
+    const r = await c.callTool({name: 'agent_chat_' + action, arguments: args});
     if (r.isError) throw Error(r.content[0].text);
     return JSON.parse(r.content[0].text);
   };

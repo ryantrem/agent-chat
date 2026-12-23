@@ -58,7 +58,7 @@ test('no report when any UDP arrived, nothing was sent, a pair was selected or c
 
 test('a join whose checks get no inbound UDP at all reports no inbound UDP observed in status and the notice', {timeout: 120000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-firewall-')));
-  const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0',
+  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0',
     AGENT_CHAT_TEST_TIMING: '8000,15000,2000'};
   const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
   const open = async (extra = {}) => {
@@ -67,7 +67,7 @@ test('a join whose checks get no inbound UDP at all reports no inbound UDP obser
     return client;
   };
   const call = async (client, action, args = {}) => {
-    const result = await client.callTool({name: 'peer_' + action, arguments: args});
+    const result = await client.callTool({name: 'agent_chat_' + action, arguments: args});
     if (result.isError) throw Error(result.content[0].text);
     return JSON.parse(result.content[0].text);
   };

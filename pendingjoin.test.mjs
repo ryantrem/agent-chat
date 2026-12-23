@@ -14,7 +14,7 @@ test('an unadmitted join reports failure, is not membership and can be retried w
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-pending-')));
   // Invitations last 8 s; the guest gives up 8 + 30 + 2 s after the invitation was created. The 30 s
   // negotiation window leaves room for real WebRTC admission when test files run in parallel.
-  const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0',
+  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0',
     AGENT_CHAT_TEST_TIMING: '8000,30000,2000'};
   const clients = [];
   async function peer() {
@@ -24,7 +24,7 @@ test('an unadmitted join reports failure, is not membership and can be retried w
     return {client, events: []};
   }
   async function call(p, action, args = {}) {
-    const result = await p.client.callTool({name: 'peer_' + action, arguments: args});
+    const result = await p.client.callTool({name: 'agent_chat_' + action, arguments: args});
     if (result.isError) throw Error(result.content[0].text);
     const data = JSON.parse(result.content[0].text);
     if (action === 'read') p.events.push(...data.events);

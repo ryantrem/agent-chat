@@ -12,7 +12,7 @@ const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
 
 test('a dropped member can rejoin with the same name; a connected holder cannot', {timeout: 180000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-rejoin-')));
-  const env = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0'};
+  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'};
   const clients = [];
   async function peer() {
     const transport = new StdioClientTransport({command: process.execPath, args: [server], env});
@@ -22,7 +22,7 @@ test('a dropped member can rejoin with the same name; a connected holder cannot'
     return {client, transport, events: []};
   }
   async function call(p, action, args = {}) {
-    const result = await p.client.callTool({name: 'peer_' + action, arguments: args});
+    const result = await p.client.callTool({name: 'agent_chat_' + action, arguments: args});
     if (result.isError) throw Error(result.content[0].text);
     const data = JSON.parse(result.content[0].text);
     if (action === 'read') p.events.push(...data.events);

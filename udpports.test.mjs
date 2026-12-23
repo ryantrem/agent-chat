@@ -43,7 +43,7 @@ async function peer(env) {
   const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
   await client.connect(new StdioClientTransport({command: process.execPath, args: [server], env}));
   const call = async (action, args = {}) => {
-    const r = await client.callTool({name: 'peer_' + action, arguments: args});
+    const r = await client.callTool({name: 'agent_chat_' + action, arguments: args});
     if (r.isError) throw Error(r.content[0].text);
     return JSON.parse(r.content[0].text);
   };
@@ -52,7 +52,7 @@ async function peer(env) {
 
 test('ICE sockets bind inside the range, peers still connect, and exhaustion fails clearly', {timeout: 120000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-ports-')));
-  const base = {...process.env, HOME: home, USERPROFILE: home, PEER_CHAT_LAN_ONLY: '1', PEER_CHAT_UPNP: '0'};
+  const base = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'};
   // Random base so parallel runs rarely collide; each process gets its own range.
   const start = 41000 + Math.floor(Math.random() * 300) * 30;
   const hostRange = `${start}-${start + 9}`, guestRange = `${start + 10}-${start + 19}`;
