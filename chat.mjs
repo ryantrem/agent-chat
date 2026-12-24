@@ -272,6 +272,9 @@ export function createChat(notify, confirmFile, sessionRoot) {
     if (inbox.length === 1) notify();
     if (typeof data.text === 'string') notify('text-ready');
   }
+  // A join that fails before the inviter applies the guest's answer has no channel to the guest, which keeps
+  // waiting until its own deadline (up to about 15 minutes). Only the local user can tell them.
+  const stranded = guest => `${guest} cannot see this failure and keeps waiting: tell them the join failed. A fresh invitation replaces their pending join.`;
   function close(l, reason, graceful = false) {
     if (!links.has(l)) return;
     const involved = admission && (l.member || l.tx === admission.tx);
@@ -295,7 +298,8 @@ export function createChat(notify, confirmFile, sessionRoot) {
     if (reason === 'Member left' && l.member)
       event({peer: l.peer, name: l.name, status: reason, announcement: `💬 ${l.name} left the chat`});
     else if (reason && !involved && reason !== 'Invitation expired')
-      event({peer: l.peer, name: l.name, invitation: l.number, status: reason});
+      event({peer: l.peer, name: l.name, invitation: l.number, status: reason,
+        ...(l.stranded && {announcement: `💬 ${l.name} did not join: ${reason}. ${stranded(l.name)}`})});
     function shutdown() {
       l.upnp?.release();
       l.dc?.close();
@@ -498,7 +502,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       const inviter = a.inviterName ?? 'the inviter';
       announcement = `💬 Join ${timedOut ? 'timed out' : 'failed'}: you did not join the chat with ${inviter}. Ask ${inviter} for a fresh invitation, then run \`/agent-chat join ${joiningName} <invitation-code>\`.`;
     } else if (a.inviter === me && outcome === 'roster mismatch')
-      announcement = `💬 ${a.guestName} did not join: ${reason}`;
+      announcement = `💬 ${a.guestName} did not join: ${reason} ${stranded(a.guestName)}`;
     else if (a.inviter === me)
       announcement = `💬 ${a.guestName} did not join: ${timedOut ? 'the connection timed out' : 'admission failed'}. Run \`/agent-chat invite\` and send them a fresh invitation.`;
     event({status: reason, failure: lastFailure, ...(announcement && {announcement})});
@@ -550,6 +554,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       : reserved.has(tag(l.name)) && others.some(p => !p.reclaim) ? 'Every participant must update Agent Chat before this display name can be reused'
       : !l.refresh && current !== l.snapshot ? 'Roster changed; guest needs updated Agent Chat' : null;
     if (failure) {
+      l.stranded = true;
       close(l, failure);
       queueMicrotask(pump);
       return;
@@ -582,6 +587,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     if (first) queue.unshift(l);
     else queue.push(l);
     l.timer = setTimeout(() => {
+      l.stranded = true;
       close(l, 'Admission queue timed out');
       pump();
     }, Math.max(0, queueWindow - (performance.now() - l.accepted)));

@@ -77,6 +77,9 @@ test('a lost link between two members fails a later join at once, naming them', 
     assert.ok(Date.now() - started < 20000);
     const notice = (await a.read({})).events.find(e => e.announcement?.includes('D did not join'));
     assert.match(notice.announcement, /(B is not connected to C|C is not connected to B)/);
+    // Astra review 4: D never hears about it (no channel yet), so the inviter is told to relay it.
+    assert.match(notice.announcement, /D cannot see this failure and keeps waiting: tell them the join failed/);
+    assert.equal(d.status().member, false);
   } finally {
     dgram.Socket.prototype.send = send;
     await Promise.allSettled([a, b, c, d].map(chat => chat.leave()));

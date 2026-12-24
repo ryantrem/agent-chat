@@ -634,6 +634,9 @@ UPnP discovery sockets also stay inside the range.
   admission the guest reports `member:false` and a `joining` section. A new
   `/agent-chat join` replaces a still-pending join without `/agent-chat leave`,
   unless its direct connection already opened and admission is finishing.
+  A join that fails at the inviter before its answer is applied (a roster
+  mismatch or an admission queue timeout) cannot reach the guest, which would
+  otherwise wait until its own deadline; the inviter's notice says to tell them.
 - Read each link from the observer to the named peer. Candidate counts and
   check-pair counts are not proof of connectivity. No selected pair means
   none observed, not a proven firewall or NAT issue. After ICE selection,
