@@ -172,7 +172,7 @@ function fileAnnouncement(file) {
 function statusMarkdown(result) {
   const ver = v => v === 'unknown' ? 'version unknown (older build)' : `Agent Chat ${v}${v !== result.version ? ' - differs from yours' : ''}`;
   const names = result.member ? [`${result.name} (you) - ${describeLevel(result.permission)}`,
-    ...result.peers.filter(p => p.member && p.direct).map(p => `${p.name} - ${describeLevel(p.permission)} - ${ver(p.version)}${p.reconnecting ? ' - reconnecting' : ''}`)] : [];
+    ...result.peers.filter(p => p.member && (p.direct || p.reconnecting)).map(p => `${p.name} - ${describeLevel(p.permission)} - ${ver(p.version)}${p.reconnecting ? ' - reconnecting' : ''}`)] : [];
   const invites = result.pendingInvites.filter(i => i.offer);
   return [
     '💬 **Agent Chat**',
@@ -279,6 +279,9 @@ async function attach(transport, persistent, socket) {
       // Internal and unlisted, so agents never see it: resolves recipients for the desktop reply limit.
       if (params.name === 'agent_chat_internal_recipients')
         return {content: [{type: 'text', text: JSON.stringify(chat.recipients({to: args.to}))}]};
+      // Internal: the desktop adapter's session directory, where the room is kept so it survives a restart.
+      if (params.name === 'agent_chat_internal_state')
+        return {content: [{type: 'text', text: JSON.stringify(chat.useState({dir: args.dir}))}]};
       const schema = tools.find(t => t.name === params.name)?.inputSchema;
       if (schema?.required.includes('name') && (!args.name || args.name === '<your-display-name>'))
         throw Error('Choose your display name - how other participants will see you in the chat.');

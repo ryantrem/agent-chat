@@ -130,6 +130,8 @@ No Copilot settings needed.
 
 Run `node --test waiting.test.mjs owner.test.mjs` for keep-alive transitions and
 an isolated LAN test of owner reattachment, offline inbox delivery and cleanup.
+Run `node --test restart.test.mjs` to kill a participant's process and restart it
+from its saved room, as Copilot does when it restarts an extension.
 
 ### Desktop with event-driven wake (recommended, experimental)
 
@@ -188,9 +190,29 @@ still need a live adapter and explicit approval. `leave` disconnects and
 discards the room and inbox; stop the owner in its terminal when no longer
 needed. Wait mode resets if the Copilot runtime stops.
 
-Without an owner, a stopped runtime loses the room. When that chat resumes,
-Agent Chat posts one 💬 notice saying it was disconnected, naming the other
-participants, and showing how to rejoin with the same name. `/agent-chat status`
+Copilot sometimes restarts an extension while the chat goes on, for example after
+an hourly managed-settings refresh. It kills the extension process and everything
+it started, so no helper process can keep the room open. Instead, Agent Chat keeps
+the room in the chat's own session state directory (`agent-chat-room-v1.json`,
+private to your account: room, names, the unread inbox, unacknowledged messages
+and a per-room DTLS certificate). The restarted extension reloads it and
+reconnects each direct link on the same UDP port with connection identities the
+two members agreed over the old encrypted link, pinned by certificate
+fingerprint. No invitation, no relay and no notice are needed; the reconnect
+takes about 10 s. Meanwhile the others list it as **reconnecting**, keep messages
+for it and deliver them once, and new joins wait. A member that does not return
+within 2 minutes is dropped with "Direct connection lost; could not reconnect".
+If none come back, the restarted chat leaves the room and says so. The same
+resume also covers a link that drops for a few seconds. File transfers in
+progress are not resumed; send the file again. `leave` deletes the saved room.
+Across different NATs the resume relies on the NAT keeping the same mappings,
+which most do for this short gap.
+
+Without an owner, a stopped runtime loses the room once the others drop it (after
+2 minutes). If the chat is resumed sooner, it reconnects as above. Otherwise it
+tries for up to 2 minutes, then posts one 💬 notice saying it could not
+reconnect, naming the other participants and showing how to rejoin with the same
+name. If nothing was saved (an older build), it posts the disconnected notice at once. `/agent-chat status`
 also reports the lost room until you create, join or leave. No notice
 appears after an explicit `leave` or when an owner reattaches. To detect this,
 the chat's own session state directory holds `agent-chat-membership-v1.json`

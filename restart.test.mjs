@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+process.env.AGENT_CHAT_LAN_ONLY = '1';
+process.env.AGENT_CHAT_UPNP = '0';
+process.env.AGENT_CHAT_UDP_PORTS = '43600-43663';
+// 30 s to resume; rebuild after the production delay once werift reports a link disconnected.
+process.env.AGENT_CHAT_TEST_RESUME_MS = '30000,4000';
+const { createChat } = await import('./chat.mjs');
+const { STATE_FILE } = await import('./resume.mjs');
+
+// Child mode: one participant in its own process, driven over IPC, so it can be killed like Copilot does.
+if (process.argv[2] === 'participant') {
+  const chat = createChat(() => {}, async () => true);
+  process.on('message', async ({n, method, args}) => {
+    try { process.send({n, result: await chat[method](args ?? {})}); }
+    catch (e) { process.send({n, error: e.message}); }
+  });
+  process.send({ready: true});
+} else {
+  const until = async (ok, what, ms = 60000) => { for (const end = Date.now() + ms; !(await ok()); await sleep(200)) assert.ok(Date.now() < end, what); };
+  function participant() {
+    const child = fork(fileURLToPath(import.meta.url), ['participant'], {stdio: 'inherit'});
+    const waiting = new Map();
+    let n = 0;
+    const ready = new Promise(resolve => child.on('message', m => {
+      if (m.ready) return resolve();
+      const w = waiting.get(m.n);
+      waiting.delete(m.n);
+      if (m.error) w?.reject(Error(m.error)); else w?.resolve(m.result);
+    }));
+    const call = (method, args) => new Promise((resolve, reject) => {
+      waiting.set(++n, {resolve, reject});
+      child.send({n, method, args});
+    });
+    return {child, ready, call};
+  }
+  const texts = events => events.filter(e => typeof e.text === 'string').map(e => e.text);
+  const drain = async read => { const all = []; for (let r; !r || r.remaining; ) { r = await read(); all.push(...r.events); if (!r.events.length) break; } return all; };
+
+  // Copilot restarts an extension by killing its process and all it started, while the chat goes on (for
+  // example an hourly managed-settings refresh). The room must survive: the restarted process rejoins from the
+  // session directory with the same identity and links, with no invitation, departure or lost-room notice.
+  test('a participant killed and restarted from its session directory rejoins its room', {timeout: 180000}, async () => {
+    const dirs = [0, 1, 2].map(() => mkdtempSync(join(tmpdir(), 'agent-chat-restart-')));
+    const a = createChat(() => {}, async () => true), c = createChat(() => {}, async () => true);
+    let b = participant(), b2;
+    try {
+      await b.ready;
+      a.useState({dir: dirs[0]});
+      c.useState({dir: dirs[2]});
+      await b.call('useState', {dir: dirs[1]});
+      await a.create({name: 'A', permission: 'full'});
+      const admit = async (join, name) => {
+        const {offer} = await a.invite({});
+        const {answer} = await join({name, permission: 'full', offer});
+        await a.accept({answer});
+      };
+      await admit(args => b.call('join', args), 'B');
+      await until(async () => (await b.call('status')).member, 'B joined');
+      await admit(args => c.join(args), 'C');
+      await until(() => c.status().member && c.status().peers.filter(p => p.member && p.direct).length === 2, 'C joined');
+      // Both of B's links have agreed resume identities.
+      await until(() => {
+        try { return JSON.parse(readFileSync(join(dirs[1], STATE_FILE), 'utf8')).links.filter(l => l.theirs && l.mine).length === 2; }
+        catch { return false; }
+      }, 'B saved its resume identities');
+      await drain(() => a.read({}));
+      await drain(() => c.read({}));
+
+      c.send({to: '@B', text: 'unread before the restart'});
+      await sleep(500);
+      b.child.kill('SIGKILL');
+      a.send({to: '@everyone', text: 'sent while B was down'});
+      await sleep(1000);
+      b2 = participant();
+      await b2.ready;
+      const restarted = Date.now();
+      const restored = await b2.call('useState', {dir: dirs[1]});
+      assert.equal(restored.restored, true);
+      assert.deepEqual(restored.reconnecting.sort(), ['A', 'C']);
+      const back = s => s.peers.filter(p => p.member && p.direct && !p.reconnecting).map(p => p.name).sort();
+      await until(async () => back(await b2.call('status')).join() === 'A,C', 'B reconnected to A and C');
+      await until(() => back(a.status()).join() === 'B,C' && back(c.status()).join() === 'A,B', 'A and C see B again');
+      // About 6 s for werift to see the old link disconnect, 4 s to give it up, then the resume. Their old
+      // connections must not take B's new checks on the same ports as signs of life (that took 40-85 s).
+      console.error('reconnected in', Date.now() - restarted, 'ms');
+      assert.ok(Date.now() - restarted < 20000, `reconnected in ${Date.now() - restarted} ms`);
+
+      const received = texts(await drain(() => b2.call('read')));
+      assert.deepEqual(received.sort(), ['sent while B was down', 'unread before the restart'], 'each message once');
+      await b2.call('send', {to: '@everyone', text: 'B is back'});
+      await until(() => a.status().unread && c.status().unread, 'B’s message arrives');
+      const aEvents = await drain(() => a.read({})), cEvents = await drain(() => c.read({}));
+      assert.deepEqual(texts(aEvents), ['B is back']);
+      assert.deepEqual(texts(cEvents), ['sent while B was down', 'B is back']);
+      for (const e of [...aEvents, ...cEvents]) assert.ok(!/left|lost|failed/i.test(`${e.status} ${e.announcement}`), JSON.stringify(e));
+      assert.equal((await b2.call('status')).room, a.status().room);
+
+      await b2.call('leave');
+      assert.equal(existsSync(join(dirs[1], STATE_FILE)), false, 'leave removes the saved room');
+      await until(async () => (await drain(() => a.read({}))).some(e => e.announcement === '💬 B left the chat'), 'A sees B leave');
+    } finally {
+      b.child.kill('SIGKILL');
+      b2?.child.kill('SIGKILL');
+      await Promise.allSettled([a.leave(), c.leave()]);
+      for (const dir of dirs) rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  // The restarted inviter (the controlling side) sends its resume checks to the guest's port, on the same
+  // addresses as the guest's old connection. That old connection must not take them as signs of life, or it is
+  // given up only after 40-85 s instead of about 10 s.
+  test('a restarted inviter is reconnected within seconds', {timeout: 120000}, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
+    const g = createChat(() => {}, async () => true);
+    let h = participant(), h2;
+    try {
+      await h.ready;
+      await h.call('useState', {dir});
+      await h.call('create', {name: 'Host', permission: 'full'});
+      const {offer} = await h.call('invite');
+      const {answer} = await g.join({name: 'Guest', permission: 'full', offer});
+      await h.call('accept', {answer});
+      await until(() => g.status().member, 'Guest joined');
+      await until(() => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]?.theirs; } catch { return false; } }, 'tickets agreed');
+      h.child.kill('SIGKILL');
+      await sleep(1000);
+      h2 = participant();
+      await h2.ready;
+      const restarted = Date.now();
+      assert.equal((await h2.call('useState', {dir})).restored, true);
+      await until(() => g.status().peers.some(p => p.name === 'Host' && p.direct && !p.reconnecting) &&
+        !g.status().peers.some(p => p.resuming), 'Guest reconnected', 90000);
+      await until(async () => (await h2.call('status')).peers.some(p => p.name === 'Guest' && p.direct && !p.reconnecting), 'Host reconnected', 30000);
+      console.error('inviter reconnected in', Date.now() - restarted, 'ms');
+      assert.ok(Date.now() - restarted < 20000, `reconnected in ${Date.now() - restarted} ms`);
+    } finally {
+      h.child.kill('SIGKILL');
+      h2?.child.kill('SIGKILL');
+      await g.leave();
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
+  // A member that never comes back is reported once, after the resume window, as before.
+  test('a killed participant that does not return is dropped after the resume window', {timeout: 120000}, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
+    const a = createChat(() => {}, async () => true);
+    const b = participant();
+    try {
+      await b.ready;
+      await b.call('useState', {dir});
+      await a.create({name: 'A', permission: 'full'});
+      const {offer} = await a.invite({});
+      const {answer} = await b.call('join', {name: 'B', permission: 'full', offer});
+      await a.accept({answer});
+      await until(async () => (await b.call('status')).member, 'B joined');
+      await until(() => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]?.theirs; } catch { return false; } }, 'tickets agreed');
+      await drain(() => a.read({}));
+      b.child.kill('SIGKILL');
+      await until(() => a.status().peers.some(p => p.name === 'B' && p.reconnecting), 'A shows B reconnecting', 30000);
+      await until(() => !a.status().peers.some(p => p.name === 'B'), 'B dropped after the window', 60000);
+      const events = await drain(() => a.read({}));
+      assert.equal(events.filter(e => e.name === 'B' && /could not reconnect/.test(e.status)).length, 1);
+    } finally {
+      b.child.kill('SIGKILL');
+      await a.leave();
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
+}

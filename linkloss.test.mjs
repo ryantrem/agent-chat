@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
 import { test } from 'node:test';
-import { createChat } from './chat.mjs';
 
 process.env.AGENT_CHAT_LAN_ONLY = '1';
 process.env.AGENT_CHAT_UPNP = '0';
+// A dropped link is resumed for this long (and rebuilt this soon after disconnecting) before it is given up.
+process.env.AGENT_CHAT_TEST_RESUME_MS = '15000,1500';
+const { createChat } = await import('./chat.mjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (ok, what, ms = 20000) => { for (const end = Date.now() + ms; !ok(); await sleep(100)) assert.ok(Date.now() < end, what); };
 
@@ -64,7 +66,7 @@ test('a lost link between two members fails a later join at once, naming them', 
     await admit(c, 'C');
     await until(() => b.status().peers.some(p => p.name === 'C' && p.member), 'B sees C');
     for (const port of [...ports(b, 'C'), ...ports(c, 'B')]) cut.add(port);
-    // werift fails the link about 30 s after replies stop.
+    // Replies stop, the link disconnects and cannot be resumed through the cut ports.
     await until(() => !b.status().peers.some(p => p.name === 'C'), 'the B-C link fails', 60000);
     assert.ok(a.status().peers.filter(p => p.member).length === 2, 'A still sees B and C');
     await a.read({});

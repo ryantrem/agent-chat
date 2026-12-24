@@ -461,9 +461,22 @@ try {
     persistent = true;
     scheduleWake(3500);
   } else if (root) {
-    // Without an owner, a membership recorded by a stopped process cannot be resumed.
-    await claimLostMembership(root);
-    void reportLostRoom(root).catch(e => console.error('Agent Chat could not report the lost room:', e.message));
+    // The room is kept in this session's directory. When Copilot restarts the extension while the chat goes on
+    // (it kills this process and all it started), the new process rejoins from it, with no lost-room notice.
+    let state;
+    try {
+      const result = await client.callTool({name: 'agent_chat_internal_state', arguments: {dir: root}}, undefined, {timeout: 10000});
+      state = result.isError ? undefined : JSON.parse(result.content[0].text);
+    } catch (e) { console.error('Agent Chat could not restore the room:', e.message); }
+    if (state?.restored) {
+      console.error(`Agent Chat restored its room (${VERSION} pid ${process.pid}); reconnecting to ${state.reconnecting.length} member(s)`);
+      await clearLost(root).catch(() => {});
+      scheduleWake(3500);
+    } else {
+      // A membership recorded by a stopped process that left nothing to restore cannot be resumed.
+      await claimLostMembership(root);
+      void reportLostRoom(root).catch(e => console.error('Agent Chat could not report the lost room:', e.message));
+    }
   }
   void logQueue('startup');
 

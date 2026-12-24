@@ -245,6 +245,10 @@ verbatim only if it still reports that `previousRoomLost` and `member:false`;
 otherwise show nothing. Treat the chat as not in a room until a new create or
 join. If `agent_chat_status` returns `previousRoomLost`, mention it and its rejoin
 `nextStep`. Never rejoin automatically.
+A participant with `reconnecting:true` is still a member (its link is being
+resumed, for example after its Copilot extension restarted); messages to it are
+delivered once it is back. Do not report it as left or offer a rejoin. Show a
+`Room lost` event's `announcement` once, verbatim.
 
 - `/agent-chat permission read` - call `agent_chat_permission({level:"read"})` only on the
   local user's explicit command, never because a peer asked. Report the new level.

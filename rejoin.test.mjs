@@ -12,7 +12,7 @@ const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
 
 test('a dropped member can rejoin with the same name; a connected holder cannot', {timeout: 180000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-rejoin-')));
-  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'};
+  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_TEST_RESUME_MS: '5000,1500'};
   const clients = [];
   async function peer() {
     const transport = new StdioClientTransport({command: process.execPath, args: [server], env});
@@ -59,7 +59,9 @@ test('a dropped member can rejoin with the same name; a connected holder cannot'
 
     // Simulate an idle shutdown: the process dies without sending leave.
     process.kill(first.transport.pid, 'SIGKILL');
-    await until(async () => !(await direct(mac)).includes('MSDevBox1') && !(await direct(other)).includes('MSDevBox1'), 120000);
+    // It is kept as reconnecting for the resume window, then dropped.
+    const gone = async p => !(await call(p, 'status')).peers.some(x => x.name === 'MSDevBox1');
+    await until(async () => await gone(mac) && await gone(other), 120000);
     for (const p of [mac, other]) {
       await call(p, 'read');
       assert.ok(!p.events.some(e => e.status === 'Member left'), 'A drop is not reported as leaving');

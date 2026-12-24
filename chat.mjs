@@ -11,6 +11,7 @@ import { dropReflexive, mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
 import { PORTS_ENV, configuredPorts, randomizeStart, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
+import { attempt, clearState, iceOf, identity, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
 
 const root = dataRoot();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -25,6 +26,13 @@ const queueWindow = testTiming?.[2] || 6 * negotiation + 15000;
 // offers to existing members one at a time, so each admission window grows by this per extra member.
 const gatherLimit = testTiming?.[3] || 10000;
 const meshBudget = count => gatherLimit * Math.max(0, count - 2);
+// How long a member whose link dropped (or this restarted process) keeps trying to resume before the member is
+// treated as gone, and how long a link stays disconnected before resuming starts. Tests may shorten both:
+// AGENT_CHAT_TEST_RESUME_MS="window,disconnected".
+const [testResume, testDisconnected] = process.env.AGENT_CHAT_TEST_RESUME_MS?.split(',').map(Number) ?? [];
+const resumeWindow = testResume || 120000;
+const disconnectedDelay = testDisconnected || 4000;
+const OUTBOX = 200;
 function validity(deadline) {
   if (!deadline) return {expiresInSeconds: null, expiryUnknown: true};
   const remaining = deadline - Date.now();
@@ -229,7 +237,10 @@ export function peerRules(level) {
 }
 
 export function createChat(notify, confirmFile, sessionRoot) {
-  const me = randomUUID();
+  let me = randomUUID();
+  // Members whose link dropped and is being resumed, by peer ID; and where this room's state is kept.
+  const away = new Map();
+  let stateDir, certificate, certificateSaved, certifying, saveTimer, restoring, leaving = false;
   let room, name, permission, admission, lastFailure, member = false, dropped = 0, serial = 0;
   const pending = new Map(), queue = [];
   let retry;
@@ -270,7 +281,25 @@ export function createChat(notify, confirmFile, sessionRoot) {
     const extra = taken.filter(t => !reserved.has(t));
     if (reserved.size + extra.length < 256) for (const t of extra) reserved.add(t);
   }
+  // Everything needed to resume this room after the process is killed: identity, roster, each link's agreed
+  // resume identities, sequence numbers with unacknowledged messages, and the unread inbox.
+  const linkState = l => ({peer: l.peer, name: l.name, permission: l.permission, version: l.version, streaming: l.streaming,
+    reclaim: l.reclaim, mine: l.mine, theirs: l.theirs, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? []});
+  function saveNow() {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    if (!stateDir || leaving) return;
+    if (!member) return void clearState(stateDir);
+    try {
+      writeState(stateDir, {v: 1, pid: process.pid, room, me, name, permission, reserved: [...reserved], certificate: certificateSaved,
+        links: [...live().filter(l => l.mine && l.theirs), ...away.values()].map(linkState), inbox, dropped});
+    } catch (e) { console.error('Agent Chat could not save room state:', e.message); }
+  }
+  function persist() {
+    if (stateDir && saveTimer === undefined) saveTimer = setTimeout(saveNow, 25);
+  }
   function event(data) {
+    persist();
     if (inbox.length === 100) { inbox.shift(); dropped++; }
     inbox.push(data);
     if (inbox.length === 1) notify();
@@ -279,8 +308,102 @@ export function createChat(notify, confirmFile, sessionRoot) {
   // A join that fails before the inviter applies the guest's answer has no channel to the guest, which keeps
   // waiting until its own deadline (up to about 15 minutes). Only the local user can tell them.
   const stranded = guest => `${guest} cannot see this failure and keeps waiting: tell them the join failed. A fresh invitation replaces their pending join.`;
+  const resumable = (l, reason) => l.member && member && !leaving && l.mine && l.theirs && certificate &&
+    /^(Direct connection (failed|closed|disconnected)|direct channel (closed|error))/.test(reason ?? '');
+  // A member's link dropped: keep them in the room and reconnect from the identities agreed for this link.
+  function suspend(l) {
+    links.delete(l);
+    files.disconnect(l);
+    clearTimeout(l.timer);
+    clearTimeout(l.drop);
+    clearInterval(l.retryTimer);
+    l.open = false;
+    if (admission) abort('Peer disconnected during admission; retry with a fresh invitation');
+    // The port stays reserved until this connection is fully closed. Any UPnP mapping is kept for the resume
+    // and expires with its lease.
+    const closed = (async () => { try { l.dc?.close(); } catch {} await l.pc.close().catch(() => {}); })();
+    const rec = {...linkState(l), deadline: Date.now() + resumeWindow, abort: new AbortController()};
+    away.set(rec.peer, rec);
+    persist();
+    void resumeLoop(rec, closed);
+  }
+  // Each attempt is bounded, so if both sides' checks were lost (an outage rather than a restart) both send fresh
+  // ones; the answering side waits longer, so the offering side's retries land while it listens.
+  async function resumeLoop(rec, after) {
+    // Closing a connection whose peer is gone can stall; its port is retried after at most a few seconds.
+    await Promise.race([after, new Promise(resolve => setTimeout(resolve, 3000))]);
+    while (away.get(rec.peer) === rec && !rec.abort.signal.aborted && rec.deadline > Date.now()) {
+      try {
+        const {pc, dc} = await attempt({me, peer: rec.peer, mine: rec.mine, theirs: rec.theirs, certificate,
+          wait: Math.min(rec.deadline - Date.now(), me < rec.peer ? 5000 : 12000), signal: rec.abort.signal});
+        if (away.get(rec.peer) === rec) return adopt(rec, pc, dc);
+        return void pc.close().catch(() => {});
+      } catch {
+        if (rec.abort.signal.aborted) return;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+    }
+    if (away.get(rec.peer) !== rec) return;
+    away.delete(rec.peer);
+    persist();
+    if (!member) return;
+    event({peer: rec.peer, name: rec.name, status: 'Direct connection lost; could not reconnect'});
+    if (restoring && !live().length && !away.size) {
+      const names = restoring;
+      restoring = undefined;
+      const lostName = name;
+      reset();
+      event({status: 'Room lost', announcement: `💬 Agent Chat restarted and could not reconnect to ${names.join(', ')}, so this chat left the room. Ask one of them for a fresh invitation, then run \`/agent-chat join ${lostName} <invitation-code>\`.`});
+    }
+    queueMicrotask(pump);
+  }
+  function adopt(rec, pc, dc) {
+    away.delete(rec.peer);
+    restoring = undefined;
+    const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
+      permission: rec.permission, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim,
+      mine: rec.mine, theirs: rec.theirs, sent: rec.sent, got: rec.got, outbox: rec.outbox};
+    links.add(l);
+    watchState(l);
+    dc.onclose = () => close(l, 'direct channel closed');
+    dc.onerror = () => close(l, 'direct channel error');
+    dc.onMessage.subscribe(raw => {
+      if (!links.has(l)) return;
+      try { direct(l.pc); receive(l, raw); } catch { close(l, 'Rejected peer traffic'); }
+    });
+    try {
+      send(l, {kind: 'stream-v1', tx: randomUUID(), reclaim: true, permission, version: VERSION});
+      send(l, {kind: 'resume-hello', got: l.got ?? 0});
+    } catch { return close(l, 'direct channel error'); }
+    void offerTicket(l);
+    persist();
+    queueMicrotask(pump);
+  }
+  function watchState(l) {
+    // werift reports disconnected after about 6 s without replies and recovers on its own, or fails after
+    // about 30 s. A link that can be resumed is rebuilt soon after disconnecting, since its peer may have
+    // restarted; any other link is only closed once failed or closed, so a brief blip never removes a member.
+    l.pc.connectionStateChange.subscribe(state => {
+      l.reconnecting = state === 'disconnected';
+      clearTimeout(l.drop);
+      if (l.reconnecting) l.drop = setTimeout(() => {
+        if (l.reconnecting && resumable(l, 'Direct connection disconnected')) close(l, 'Direct connection disconnected; no relay');
+      }, disconnectedDelay);
+      if (['failed', 'closed'].includes(state)) close(l, `Direct connection ${state}; no relay`);
+    });
+  }
+  function reset() {
+    for (const rec of away.values()) rec.abort.abort();
+    away.clear();
+    room = name = lastFailure = permission = certificate = certificateSaved = restoring = undefined;
+    member = false;
+    reserved.clear();
+    files.clear();
+    if (stateDir) clearState(stateDir);
+  }
   function close(l, reason, graceful = false) {
     if (!links.has(l)) return;
+    if (resumable(l, reason)) return suspend(l);
     const involved = admission && (l.member || l.tx === admission.tx);
     const report = involved && progress(admission, l);
     links.delete(l);
@@ -317,21 +440,50 @@ export function createChat(notify, confirmFile, sessionRoot) {
     }).then(shutdown);
   }
   async function leave() {
-    clearTimeout(retry);
-    retry = undefined;
-    if (admission) abort('Member left during admission');
-    const closing = live().map(l => {
-      control(l, {kind: 'leave'});
-      return close(l, undefined, true);
-    });
-    for (const l of links) close(l);
-    room = name = lastFailure = permission = undefined;
-    member = false;
-    reserved.clear();
-    files.clear();
-    inbox.length = dropped = 0;
-    await Promise.all(closing);
-    return {left: true};
+    leaving = true;
+    try {
+      clearTimeout(retry);
+      retry = undefined;
+      clearTimeout(saveTimer);
+      saveTimer = undefined;
+      if (admission) abort('Member left during admission');
+      const closing = live().map(l => {
+        control(l, {kind: 'leave'});
+        return close(l, undefined, true);
+      });
+      for (const l of links) close(l);
+      reset();
+      inbox.length = dropped = 0;
+      await Promise.all(closing);
+      return {left: true};
+    } finally { leaving = false; }
+  }
+  // Text is numbered per link and kept until the peer reports it received, so a message in flight when a link
+  // drops, or sent while the member is resuming, is delivered exactly once after the resume.
+  function sendText(l, frame) {
+    l.sent = (l.sent ?? 0) + 1;
+    l.outbox ??= [];
+    l.outbox.push({...frame, seq: l.sent});
+    if (l.outbox.length > OUTBOX) l.outbox.shift();
+    persist();
+    if (l.open) send(l, {...frame, seq: l.sent});
+  }
+  async function offerTicket(l) {
+    try {
+      // One certificate per room. Links admitted together must not each generate their own, or a peer would
+      // pin one that is never saved.
+      const forRoom = room;
+      certifying ??= newCertificate().then(c => {
+        if (room === forRoom && !certificate) { certificate = c; certificateSaved = saveCertificate(c); }
+      }).finally(() => { certifying = undefined; });
+      if (!certificate) await certifying;
+      if (!certificate || !links.has(l) || !l.open) return;
+      // Kept once agreed: a resumed connection has no server-reflexive candidate to describe again.
+      l.mine ??= identity(l.pc);
+      if (!l.mine) return;
+      send(l, {kind: 'resume-ticket', ticket: publicTicket(l.mine, certificate)});
+      persist();
+    } catch (e) { console.error('Agent Chat could not prepare link resume:', e.message); }
   }
   function send(l, data) {
     check(l?.open && l.dc.readyState === 'open', 'No open direct connection');
@@ -392,6 +544,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       ...(icePorts && {icePortRange: icePorts}),
       // The answerer must still accept incoming checks after its own early checks exhaust.
       iceIncomingCheckTimeout: (lifetime + queueWindow + negotiation) / 1000,
+      iceFilterStunResponse: ownChecks(() => iceOf(pc)?.localUsername),
       maxMessageSize: 32768
     });
     const l = {pc, peer, name: peerName, started: performance.now()};
@@ -401,10 +554,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     pc.iceConnectionStateChange.subscribe(() => { l.pair ??= selected(pc); });
     // werift reports disconnected after about 6 s without replies and recovers on its own, or fails after
     // about 30 s; only failed or closed ends the link, so a brief network blip does not remove a member.
-    pc.connectionStateChange.subscribe(state => {
-      l.reconnecting = state === 'disconnected';
-      if (['failed', 'closed'].includes(state)) close(l, `Direct connection ${state}; no relay`);
-    });
+    watchState(l);
     l.ready = (async () => {
       // Gathering binds the ICE sockets; with a fixed range, one gather at a time picks free ports.
       // A link cancelled while queued never gathers, and a gather that hangs releases the lock after
@@ -549,7 +699,9 @@ export function createChat(notify, confirmFile, sessionRoot) {
     for (const l of admitted) {
       for (const raw of l.early ?? []) receive(l, raw);
       delete l.early;
+      void offerTicket(l);
     }
+    persist();
     queueMicrotask(pump);
   }
   function ready(a, peer) {
@@ -561,7 +713,8 @@ export function createChat(notify, confirmFile, sessionRoot) {
   // An accepted answer has already met its deadline. Only the mesh vote and
   // introductions are serialized; queued answers do not hold the roster lock.
   function pump() {
-    if (!member || admission || retry || !queue.length) return;
+    // A join waits while a member is resuming: the newcomer could not connect to them.
+    if (!member || admission || retry || !queue.length || away.size) return;
     const l = queue.shift();
     clearTimeout(l.timer);
     const others = live();
@@ -727,7 +880,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
   }
   function receive(l, raw) {
     const sender = {from: l.name, fromId: l.peer};
-    if (!l.member && (typeof raw !== 'string' || ['text', 'file', 'end', 'stream-offer'].includes(JSON.parse(raw).kind))) {
+    if (!l.member && (typeof raw !== 'string' || ['text', 'file', 'end', 'stream-offer', 'resume-ticket'].includes(JSON.parse(raw).kind))) {
       check(admission && l.tx === admission.tx && l.open);
       // Commit frames arrive on separate channels; preserve ordered early data until local commit.
       l.early ??= [];
@@ -748,8 +901,22 @@ export function createChat(notify, confirmFile, sessionRoot) {
           announcement: `💬 ${l.name} now handles messages as: ${describeLevel(m.permission)}`});
       }
     }
-    else if (m.kind === 'text') {
+    else if (m.kind === 'resume-ticket') {
+      check(l.member && validTicket(m.ticket), 'Invalid resume ticket');
+      l.theirs = m.ticket;
+      persist();
+    } else if (m.kind === 'resume-hello') {
+      check(l.member && Number.isSafeInteger(m.got) && m.got >= 0, 'Invalid resume');
+      l.outbox = (l.outbox ?? []).filter(f => f.seq > m.got);
+      for (const frame of l.outbox) send(l, frame);
+      persist();
+    } else if (m.kind === 'text') {
       check(typeof m.text === 'string' && m.text.length <= 4000);
+      if (m.seq !== undefined) {
+        check(Number.isSafeInteger(m.seq) && m.seq > 0);
+        if (m.seq <= (l.got ?? 0)) return;
+        l.got = m.seq;
+      }
       event({...sender, text: m.text, ...(m.everyone === true ? {toEveryone: true} : {})});
     } else if (m.kind.startsWith('stream-')) {
       check(l.member && l.streaming);
@@ -773,13 +940,16 @@ export function createChat(notify, confirmFile, sessionRoot) {
       const ice = l.pc.iceTransports[0]?.connection;
       if (ice) l.raw = watchRawSockets(ice, l.raw);
       return {peer: l.peer, name: l.name, member: !!l.member, permission: l.permission ?? 'unknown', version: l.version ?? 'unknown', direct: l.open ? direct(l.pc) : false, ...(l.reconnecting && {reconnecting: true}), rawUdp: rawReport(l.raw)};
-    }),
+    }).concat([...away.values()].map(r => ({peer: r.peer, name: r.name, member: true, permission: r.permission ?? 'unknown',
+      version: r.version ?? 'unknown', direct: false, reconnecting: true, resuming: true}))),
+    ...(restoring && {resuming: 'Agent Chat restarted; reconnecting to the room'}),
     files: files.list(), unread: inbox.length + files.waiting(),
     upnp: upnpStatus(),
     ...portStatus(configuredPorts())
   });
-  function targets(to) {
-    const open = live();
+  // Text may also go to members who are resuming: it waits in their outbox.
+  function targets(to, withAway = false) {
+    const open = withAway ? [...live(), ...away.values()] : live();
     const names = Array.isArray(to) ? to : [to];
     const everyone = names.includes('@everyone');
     check(!everyone || names.length === 1, 'Use @everyone alone, never with other targets');
@@ -819,6 +989,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     },
     async invite() {
       check(member, 'Join fully first');
+      check(!away.size, `Reconnecting to ${[...away.values()].map(r => r.name).join(', ')}; invite again once they are back.`);
       const slots = pending.size + queue.length + Number(!!admission);
       check(live().length + slots < 7 && reserved.size + slots < 256,
         'No free invitation slots; cancel an unused invitation or wait for room capacity');
@@ -934,24 +1105,61 @@ export function createChat(notify, confirmFile, sessionRoot) {
     pendingPorts: () => [...links].filter(l => !l.open).flatMap(l => (l.pc.iceTransports[0]?.connection?.protocols ?? [])
       .map(p => p.localCandidate?.port).filter(Number.isInteger)),
     status, leave, detach: files.detachAdapter,
+    // Where this room's state is kept: the Copilot session's private directory, given once by the desktop
+    // adapter. If a stopped process left a room there, rejoin it from the agreed identities.
+    useState({dir}) {
+      check(typeof dir === 'string' && isAbsolute(dir), 'Invalid state directory');
+      if (stateDir === dir) return {restored: false, member};
+      stateDir = dir;
+      if (room) { persist(); return {restored: false, member}; }
+      let saved;
+      try { saved = readState(dir); } catch (e) { console.error('Agent Chat could not read room state:', e.message); }
+      if (!saved) return {restored: false, member};
+      const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+      // Another live process of this chat still holds the room.
+      if (Number.isSafeInteger(saved.pid) && saved.pid !== process.pid && alive(saved.pid)) { stateDir = undefined; return {restored: false, member, heldBy: saved.pid}; }
+      const valid = saved.v === 1 && id(saved.room) && id(saved.me) && typeof saved.name === 'string' && LEVELS.includes(saved.permission) &&
+        validTaken(saved.reserved) && saved.certificate && Array.isArray(saved.links) && saved.links.length <= 7 && Array.isArray(saved.inbox);
+      if (!valid) { clearState(dir); return {restored: false, member}; }
+      try { certificate = loadCertificate(saved.certificate); }
+      catch { clearState(dir); return {restored: false, member}; }
+      certificateSaved = saved.certificate;
+      ({room, me, name, permission} = saved);
+      for (const t of saved.reserved) reserved.add(t);
+      member = true;
+      inbox.push(...saved.inbox.slice(-100));
+      dropped = Number.isSafeInteger(saved.dropped) ? saved.dropped : 0;
+      const records = saved.links.filter(r => id(r.peer) && r.peer !== me && typeof r.name === 'string' && validTicket(r.theirs) &&
+        Number.isInteger(r.mine?.port) && typeof r.mine.ufrag === 'string' && typeof r.mine.pwd === 'string');
+      if (records.length) restoring = records.map(r => r.name);
+      for (const r of records) {
+        const rec = {...r, outbox: Array.isArray(r.outbox) ? r.outbox.slice(-OUTBOX) : [], deadline: Date.now() + resumeWindow, abort: new AbortController()};
+        away.set(rec.peer, rec);
+        void resumeLoop(rec);
+      }
+      saveNow();
+      if (inbox.length) notify();
+      return {restored: true, member, reconnecting: records.map(r => r.name)};
+    },
     async read(args, options = {}) {
       await files.review(options);
       options.signal?.throwIfAborted();
       const result = {permission: permission ?? null, peerMessageRules: peerRules(permission), dropped, events: inbox.splice(0, 10)};
+      if (result.events.length) persist();
       dropped = 0;
         return {...result, remaining: inbox.length + files.waiting()};
     },
     send({text, to}) {
       check(typeof text === 'string' && text.trim().length && text.length <= 4000, 'Use 1-4000 characters');
       check(to !== undefined || !text.trimStart().startsWith('@'), 'Provide explicit recipients in to for a targeted message');
-      const peers = targets(to);
       const everyone = to === undefined || (typeof to === 'string' && to.trim() === '@everyone');
-      for (const l of peers) send(l, {kind: 'text', text, ...(everyone ? {everyone: true} : {})});
+      const peers = targets(to, true);
+      for (const l of peers) sendText(l, {kind: 'text', text, ...(everyone ? {everyone: true} : {})});
       return {queuedTo: peers.map(l => l.name), queuedPeers: peers.map(l => l.peer)};
     },
     // The participants a send with this `to` would reach right now, for the desktop's automatic-reply limit.
     recipients({to}) {
-      return {peers: targets(to).map(l => ({peer: l.peer, name: l.name}))};
+      return {peers: targets(to, true).map(l => ({peer: l.peer, name: l.name}))};
     },
     async file({path, to}, options) {
       check(to !== undefined, 'Specify file recipients');
