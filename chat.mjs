@@ -86,7 +86,9 @@ function agentName(value) {
   return name;
 }
 const key = name => agentName(name).replace(/[\uFE0E\uFE0F]/gu, '').toUpperCase();
-const alias = name => key(name.replace(/\p{RGI_Emoji}/gv, '').trim() || name);
+// The name without emoji, for @shorthand; undefined when that is not itself a valid name (e.g. `🔵-Alice` leaves
+// `-Alice`), so it simply never matches instead of failing other recipients.
+const alias = name => { try { return key(name.replace(/\p{RGI_Emoji}/gv, '').trim() || name); } catch { return undefined; } };
 function decode(token) {
   check(typeof token === 'string' && token.length <= 64000, invalidToken);
   token = token.trim().replace(/\\([_.+-])/g, '$1');
