@@ -256,6 +256,13 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
           reason: 'the router already sends this external port to another mapping, so peers cannot reach this candidate through it'});
         continue;
       }
+      // Already sent to this ICE socket by an entry this host did not create here: use it, never claim it, so
+      // release leaves it to whoever made it.
+      if (before) {
+        Object.assign(entry, {result: 'mapped', internalClient: 'this host', existing: true});
+        ports.push(c.port);
+        continue;
+      }
       pending.push({entry, c, base: bases[i]});
     }
     // The caller may leave these candidates out of its code (returns true); adding and verifying the rest
@@ -300,8 +307,9 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
       for (const port of added) void (async () => {
         const now = await lookup(port);
         const mine = targets.get(port);
-        // null: already gone; undefined: the router cannot say, so the mapping is deleted as before.
-        if (now === null || (now && (now.client !== mine.client || now.port !== mine.port))) return;
+        // Deleted only when the router confirms it still targets this ICE socket; if it cannot say, the
+        // 15-minute lease is left to expire rather than risk removing another host's entry.
+        if (!now || now.client !== mine.client || now.port !== mine.port) return;
         await soap(g, 'DeletePortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort><NewProtocol>UDP</NewProtocol>`);
       })().catch(() => {});
     }};

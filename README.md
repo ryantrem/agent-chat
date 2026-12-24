@@ -23,7 +23,7 @@ for this check (`AGENT_CHAT_UPNP_WAIT_MS`); a slower router or a conflict found
 only after adding is reported in status without changing the code. After adding, it asks
 again and counts the port as `mapped` only if the router confirms it targets
 this computer; otherwise the port is reported as `conflict` or `unverified`.
-Closing a link deletes only mappings this computer added, and only while the router still sends the port to this computer (an expired lease may have gone to another LAN host).
+A mapping that already sends the port to this computer is used as is and never deleted. Closing a link deletes only mappings this computer added, and only while the router confirms it still sends the port to this computer (an expired lease may have gone to another LAN host); if the router cannot say, the 15-minute lease is left to expire.
 There is no lease renewal. Closing a link attempts deletion; cleanup is not
 guaranteed. Discovery or mapping failure does not prevent ordinary direct ICE.
 Use only on trusted networks where you have permission to request mappings.

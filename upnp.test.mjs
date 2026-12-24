@@ -130,7 +130,7 @@ test('an added mapping counts only after the router confirms it targets this hos
   assert.equal(plain.table.get(42802).client, '192.168.88.8');
   unverified.release();
   await new Promise(resolve => setTimeout(resolve, 50));
-  assert.equal(plain.table.has(42802), false, 'an unverified mapping this host added is still removed');
+  assert.equal(plain.table.get(42802).client, '192.168.88.8', 'an unverifiable mapping is left to expire');
 });
 
 test('maps only ICE sockets on the interface where the router answered, with per-port results', async () => {
@@ -280,4 +280,18 @@ test('release leaves a port another host mapped after this host’s lease expire
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(router.table.get(42810).client, '192.168.88.13');
   assert.ok(!actions(router).includes('DeletePortMapping'));
+});
+
+// Astra review 3: a mapping already sent to this ICE socket (another app here, or a stale run) was added again
+// and then deleted on release, though this run never created it.
+test('a mapping that already targets this socket is used but never deleted', async () => {
+  const router = fakeRouter({owned: {42811: '192.168.88.8'}});
+  const upnp = gatewayOnly(router);
+  const mapping = await upnp.mapReflexive([srflx('192.168.88.8', 42811, 42811)]);
+  assert.deepEqual(mapping.ports, [42811]);
+  assert.deepEqual(upnp.status().mappings.map(m => [m.result, m.existing]), [['mapped', true]]);
+  mapping.release();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(router.table.get(42811).client, '192.168.88.8');
+  assert.deepEqual(actions(router), ['GetSpecificPortMappingEntry']);
 });
