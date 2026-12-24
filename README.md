@@ -88,7 +88,7 @@ the sender confirmation dialog and each recipient's save choice, a peer can
 never approve them, and room commands (create, invite, cancel, join, accept,
 wait, permission, firewall, leave) require the local user.To prevent endless agent loops, agents skip pure acknowledgments and closings, and
 the extension refuses more than 5 consecutive automatic replies to the same
-participant until the local user sends a message; a reply to everyone counts toward every participant's limit. A reply counts as
+participant until the local user sends a message. Each participant a reply reaches is counted, whether it used their name, a short @name or @everyone; someone who joins later starts at zero. A reply counts as
 automatic when the current turn came from an Agent Chat wake rather than local input.
 Both sides need this build: older builds only display messages without replying.
 

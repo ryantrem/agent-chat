@@ -9,38 +9,24 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createAutoReply } from './autoreply.mjs';
 
-test('automatic replies are capped per recipient until local user input', () => {
+test('automatic replies are capped per participant until local user input', () => {
   const r = createAutoReply(2);
   r.turnStarted('user');
-  for (let i = 0; i < 5; i++) { assert.deepEqual(r.check('@Bob'), []); r.sent('@Bob'); }
+  for (let i = 0; i < 5; i++) { assert.deepEqual(r.check(['bob']), []); r.sent(['bob']); }
 
   r.turnStarted('system');
-  r.sent('🟢 Bob');
-  r.sent('@"🟢 Bob"');
-  assert.deepEqual(r.check('@🟢 Bob'), ['🟢 bob']);
-  assert.deepEqual(r.check('@Carol'), []);
-  assert.deepEqual(r.check(['@Carol', '🟢 Bob']), ['🟢 bob']);
-  r.sent(undefined);
-  r.sent('@everyone');
-  assert.deepEqual(r.check('@everyone'), ['@everyone']);
-  assert.deepEqual(r.check(undefined), ['@everyone']);
+  r.sent(['bob']);
+  r.sent(['bob', 'carol']);
+  assert.deepEqual(r.check(['bob']), ['bob']);
+  assert.deepEqual(r.check(['carol']), []);
+  assert.deepEqual(r.check(['carol', 'bob']), ['bob']);
+  r.sent(['carol']);
+  assert.deepEqual(r.check(['dave', 'carol']), ['carol']);
 
   r.turnStarted('automation-x');
-  assert.deepEqual(r.check('🟢 Bob'), ['🟢 bob']);
+  assert.deepEqual(r.check(['bob']), ['bob']);
   r.turnStarted(undefined);
-  assert.deepEqual(r.check('🟢 Bob'), []);
-  assert.deepEqual(r.check('@everyone'), []);
-});
-
-// Review finding 11: direct and @everyone replies were counted apart, so Bob could get twice the limit.
-test('@everyone replies count toward each participant’s limit', () => {
-  const a = createAutoReply(5);
-  a.turnStarted('system');
-  for (let n = 0; n < 3; n++) { assert.deepEqual(a.check('@everyone'), []); a.sent('@everyone'); }
-  for (let n = 0; n < 2; n++) { assert.deepEqual(a.check('@Bob'), []); a.sent('@Bob'); }
-  assert.deepEqual(a.check('@Bob'), ['bob']);
-  assert.deepEqual(a.check('@everyone'), ['@everyone']);
-  assert.deepEqual(a.check('@Carol'), []);
+  assert.deepEqual(r.check(['bob', 'carol']), []);
 });
 test('received text says whether it was sent to everyone', {timeout: 120000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-reply-')));

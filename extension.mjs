@@ -310,9 +310,13 @@ const definitions = tools.map(({name, description, inputSchema}) => {
   async function handler(args) {
     await ready;
     if (connectionError) return failure(connectionError);
-    if (name === 'agent_chat_send') {
-      const capped = autoReply.check(args?.to);
-      if (capped.length) return failure(`Automatic reply limit reached (${AUTO_REPLY_LIMIT} in a row) for ${capped.join(', ')}. Not sent. Tell the local user the conversation paused to prevent an agent reply loop; it resumes after the local user sends a message.`);
+    if (name === 'agent_chat_send' && autoReply.automatic) {
+      // Charged per participant actually reached, whatever name, alias or broadcast the agent used. If the
+      // recipients cannot be resolved, the send itself fails with the reason.
+      const resolved = await client.callTool({name: 'agent_chat_internal_recipients', arguments: {to: args?.to}});
+      const peers = resolved.isError ? [] : JSON.parse(resolved.content[0].text).peers;
+      const capped = new Set(autoReply.check(peers.map(p => p.peer)));
+      if (capped.size) return failure(`Automatic reply limit reached (${AUTO_REPLY_LIMIT} in a row) for ${peers.filter(p => capped.has(p.peer)).map(p => p.name).join(', ')}. Not sent. Tell the local user the conversation paused to prevent an agent reply loop; it resumes after the local user sends a message.`);
     }
     if (name === 'agent_chat_create' || name === 'agent_chat_join') keepAlive = true;
     const result = await client.callTool({name, arguments: args ?? {}}, undefined,
@@ -362,7 +366,7 @@ const definitions = tools.map(({name, description, inputSchema}) => {
       }
       return success(data);
     }
-    if (name === 'agent_chat_send' && !result.isError) autoReply.sent(args?.to);
+    if (name === 'agent_chat_send' && !result.isError) autoReply.sent(JSON.parse(result.content[0].text).queuedPeers ?? []);
     if (!result.isError && name !== 'agent_chat_leave') await refreshMembership().catch(() => {});
     return {resultType: result.isError ? 'failure' : 'success', textResultForLlm: result.content[0].text};
   }

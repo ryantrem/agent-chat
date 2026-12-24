@@ -275,8 +275,11 @@ async function attach(transport, persistent, socket) {
     requestServer.run(server, () => handle(request, context)));
   async function handle({params}, {signal, requestId}) {
     try {
-      const schema = tools.find(t => t.name === params.name)?.inputSchema;
       const args = params.arguments ?? {};
+      // Internal and unlisted, so agents never see it: resolves recipients for the desktop reply limit.
+      if (params.name === 'agent_chat_internal_recipients')
+        return {content: [{type: 'text', text: JSON.stringify(chat.recipients({to: args.to}))}]};
+      const schema = tools.find(t => t.name === params.name)?.inputSchema;
       if (schema?.required.includes('name') && (!args.name || args.name === '<your-display-name>'))
         throw Error('Choose your display name - how other participants will see you in the chat.');
       if (['agent_chat_create', 'agent_chat_join'].includes(params.name) && !args.permission)

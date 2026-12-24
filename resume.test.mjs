@@ -62,7 +62,7 @@ export async function joinSession({tools, hooks}) {
       if (hold) { globalThis.held = []; continue; }
       if (release) { for (const [m, resolve] of globalThis.held) { const messageId = 'm' + ++ids; resolve(messageId); send2(m, messageId); } globalThis.held = undefined; continue; }
       // The local user starts a turn, which stays running until idle.
-      if (turn) { busy = true; fire('user.message', {messageId: 'turn' + ++ids, source: 'user'}); continue; }
+      if (turn) { busy = true; fire('user.message', {messageId: 'turn' + ++ids, source: turn === 'system' ? 'system' : 'user'}); continue; }
       if (idle) { endTurn(); continue; }
       // The next user prompt runs everything stuck first, oldest first, then itself.
       if (userPrompt) { const items = stuck; stuck = []; void run([...items, [{source: 'user', prompt: 'typed'}, 'typed' + ++ids]]); continue; }
@@ -502,11 +502,14 @@ async function harness(t, prefix, n, extraEnv = {}) {
   });
   let next = 0;
   const control = value => child.stdin.write(JSON.stringify(value) + '\n');
-  const host = async (name, args = {}) => {
+  const raw = (name, args = {}) => {
     const k = ++next;
     const reply = new Promise(resolve => replies.set(k, resolve));
     control({id: k, name, args});
-    const result = await reply;
+    return reply;
+  };
+  const host = async (name, args = {}) => {
+    const result = await raw(name, args);
     assert.equal(result.resultType, 'success', result.textResultForLlm);
     return JSON.parse(result.textResultForLlm);
   };
@@ -525,7 +528,7 @@ async function harness(t, prefix, n, extraEnv = {}) {
     return call;
   };
   const total = () => Object.values(seen).reduce((sum, list) => sum + list.length, 0);
-  return {seen, log, control, host, until, guest, total};
+  return {seen, log, control, host, raw, until, guest, total};
 }
 
 // Review finding 1: with keep-alive on, a wake sent during the agent's turn got stuck behind the keep-alive
@@ -630,4 +633,30 @@ test('a wake queued before leave is blocked locally; the new room gets its own',
   await h.host('agent_chat_read');
   assert.equal(h.seen.blocked[0].prompt, h.seen.stuckSend[0].prompt);
   assert.ok(h.log.some(l => l.startsWith('Agent Chat skipped a wake from before leave')), h.log.join('\n'));
+});
+
+// Astra review 9: the limit counted the strings agents typed, so five replies to @Bob left 🟢 Bob (his exact
+// name) unlimited, and @everyone replies kept counting against members who joined after them. It now charges
+// the participants each send actually reached.
+test('the automatic reply limit counts participants, not the names used', win, async t => {
+  const h = await harness(t, 'replies', 'c');
+  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  await h.guest('🟢 Bob');
+  h.control({turn: 'system'});
+  for (let i = 0; i < 5; i++) await h.host('agent_chat_send', {to: '@Bob', text: `reply ${i}`});
+  const exact = await h.raw('agent_chat_send', {to: '🟢 Bob', text: 'one more'});
+  assert.equal(exact.resultType, 'failure', 'the exact name shares the alias’s budget');
+  assert.match(exact.textResultForLlm, /Automatic reply limit reached .* for 🟢 Bob\. Not sent/);
+
+  // A local prompt resets; then broadcasts reach Bob only, and a member who joins later starts at zero.
+  h.control({idle: true});
+  h.control({turn: true});
+  h.control({idle: true});
+  h.control({turn: 'system'});
+  for (let i = 0; i < 5; i++) await h.host('agent_chat_send', {to: '@everyone', text: `all ${i}`});
+  await h.guest('Carol');
+  await h.host('agent_chat_send', {to: '@Carol', text: 'first reply to Carol'});
+  const all = await h.raw('agent_chat_send', {to: '@everyone', text: 'all again'});
+  assert.equal(all.resultType, 'failure');
+  assert.match(all.textResultForLlm, /for 🟢 Bob\. Not sent/);
 });
