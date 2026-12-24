@@ -17,20 +17,34 @@ const fakeSdk = `
 export async function joinSession({tools}) {
   const defs = new Map(tools.definitions.map(d => [d.name, d]));
   const emit = value => process.stdout.write(JSON.stringify(value) + '\\n');
-  let buffer = '';
+  const listeners = new Map();
+  const fire = (type, data) => { for (const f of listeners.get(type) ?? []) f({type, data}); };
+  let buffer = '', ids = 0;
+  // The app consumes a message: it appears in the timeline as user.message with the send's messageId.
+  const deliver = (m, messageId) => { emit({send: m}); fire('user.message', {messageId, source: 'system'}); };
   process.stdin.setEncoding('utf8').on('data', chunk => {
     buffer += chunk;
     for (let i; (i = buffer.indexOf('\\n')) >= 0;) {
-      const {id, name, args, hangNext, hold, release} = JSON.parse(buffer.slice(0, i));
+      const {id, name, args, hangNext, hold, queue, release, drop} = JSON.parse(buffer.slice(0, i));
       buffer = buffer.slice(i + 1);
       if (hangNext) { globalThis.hangNext = true; continue; }
       if (hold) { globalThis.held = []; continue; }
-      if (release) { for (const [m, resolve] of globalThis.held) { emit({send: m}); resolve('message'); } globalThis.held = undefined; continue; }
+      if (queue) { globalThis.queued = []; continue; }
+      if (release && globalThis.queued) {
+        for (const [m, messageId] of globalThis.queued) deliver(m, messageId);
+        globalThis.queued = undefined;
+        fire('session.idle', {});
+        continue;
+      }
+      if (release) { for (const [m, resolve] of globalThis.held) { const messageId = 'm' + ++ids; deliver(m, messageId); resolve(messageId); } globalThis.held = undefined; continue; }
+      // The queue is cleared without running, as when the user removes queued messages; then the session idles.
+      if (drop) { globalThis.queued = []; fire('session.idle', {}); continue; }
       defs.get(name).handler(args).then(result => emit({id, result}));
     }
   });
   return {
     sessionId: process.env.FAKE_SESSION_ID, workspacePath: process.env.FAKE_ROOT, capabilities: {}, ui: {},
+    on(type, f) { listeners.set(type, [...(listeners.get(type) ?? []), f]); return () => {}; },
     async send(message) {
       if (process.env.FAKE_SEND === 'fail') throw Error('Pending response rejected since connection got disposed');
       if (process.env.FAKE_SEND === 'hang') return new Promise(() => {});
@@ -38,8 +52,11 @@ export async function joinSession({tools}) {
       if (globalThis.hangNext) { globalThis.hangNext = false; emit({sendHung: message}); return new Promise(() => {}); }
       // While held, sends stay unsettled until released, like the app delaying them during a busy session.
       if (globalThis.held) { emit({sendHung: message}); return new Promise(resolve => globalThis.held.push([message, resolve])); }
-      emit({send: message});
-      return 'message';
+      const messageId = 'm' + ++ids;
+      // While busy, a send is admitted to the queue at once and only consumed later.
+      if (globalThis.queued) { emit({queuedSend: message}); globalThis.queued.push([message, messageId]); return messageId; }
+      deliver(message, messageId);
+      return messageId;
     },
     rpc: {tasks: {
       async register() { return {task: {id: 'task', sequence: 0, status: 'running'}}; },
@@ -416,6 +433,76 @@ test('a held wake send still counts after leave and rejoin', win, async () => {
     await until(() => sends.length === 1, 'the held send is delivered');
   } finally {
     await Promise.all(guests.map(g => g.close().catch(() => {})));
+    if (child) { child.kill(); await once(child, 'exit'); }
+    await rm(home, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
+// win2 on e05b08c1: while the session was busy, each 30 s recheck queued another wake (send settles on queue
+// admission), and after leave they all ran as empty wakes seconds apart. Now a queued wake counts as
+// outstanding until the app consumes it; only a wake dropped from the queue is replaced.
+test('wakes queued while busy are not stacked, and none follow leave', win, async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-queued-')));
+  const id = '0bb00000-0000-4000-8000-000000000006';
+  const root = join(home, '.copilot', 'session-state', id);
+  const env = {...process.env, HOME: home, USERPROFILE: home, FAKE_ROOT: root, FAKE_SESSION_ID: id,
+    AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
+    AGENT_CHAT_WAKE_TIMEOUT_MS: '500', AGENT_CHAT_WAKE_RECHECK_MS: '1000', AGENT_CHAT_WAKE_REPLACE_MS: '1500'};
+  let child, guest;
+  try {
+    await mkdir(root, {recursive: true});
+    const code = join(home, 'bundle');
+    await bundle(code);
+    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'inherit']});
+    const sends = [], queued = [], replies = new Map();
+    let next = 0;
+    createInterface({input: child.stdout}).on('line', line => {
+      const value = JSON.parse(line);
+      if (value.send) sends.push(value.send);
+      else if (value.queuedSend) queued.push(value.queuedSend);
+      else replies.get(value.id)?.(value.result);
+    });
+    const control = value => child.stdin.write(JSON.stringify(value) + '\n');
+    const host = async (name, args = {}) => {
+      const n = ++next;
+      const reply = new Promise(resolve => replies.set(n, resolve));
+      control({id: n, name, args});
+      const result = await reply;
+      assert.equal(result.resultType, 'success', result.textResultForLlm);
+      return JSON.parse(result.textResultForLlm);
+    };
+    const until = async (ok, what) => { for (const end = Date.now() + 30000; !(await ok()); await sleep(100)) assert.ok(Date.now() < end, what); };
+    const token = command => command.trim().split(/\s+/).pop();
+
+    control({queue: true});
+    await host('agent_chat_create', {name: 'Host', permission: 'full'});
+    guest = new Client({name: 'Guest', version: '1'});
+    await guest.connect(new StdioClientTransport({command: process.execPath,
+      args: [fileURLToPath(new URL('./server.mjs', import.meta.url))], env}));
+    const call = async (action, args = {}) => JSON.parse((await guest.callTool({name: 'agent_chat_' + action, arguments: args})).content[0].text);
+    const {command} = await host('agent_chat_invite');
+    const {command: answer} = await call('join', {name: 'Guest', permission: 'full', offer: token(command)});
+    await host('agent_chat_accept', {answer: token(answer)});
+    await until(async () => (await call('status')).member, 'guest admitted');
+    await until(() => queued.length === 1, 'a wake is queued for the join');
+    // Many recheck, timeout and replacement periods while the join stays unread and the session busy.
+    await sleep(7000);
+    assert.equal(queued.length, 1, 'only one wake is queued while busy');
+
+    // A wake removed from the queue without running is replaced once.
+    control({drop: true});
+    await until(() => queued.length === 2, 'a dropped wake is replaced');
+    await sleep(3000);
+    assert.equal(queued.length, 2);
+
+    // After leave there is nothing to read; the queued wake runs once, and nothing follows it.
+    await host('agent_chat_leave');
+    control({release: true});
+    await until(() => sends.length === 1, 'the queued wake runs');
+    await sleep(4000);
+    assert.equal(sends.length + queued.length, 3, 'no further wakes after leave');
+  } finally {
+    await guest?.close().catch(() => {});
     if (child) { child.kill(); await once(child, 'exit'); }
     await rm(home, {recursive: true, force: true}).catch(() => {});
   }
