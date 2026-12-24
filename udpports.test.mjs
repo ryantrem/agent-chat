@@ -116,14 +116,28 @@ test('ICE sockets bind inside the range, peers still connect, and exhaustion fai
   }
 });
 
-test('the first ICE port is random within the range and falls back to the bottom when too few are free there', async () => {
+test('the first ICE port is the first free one from a random point, wrapping around the range', async () => {
   const ice = [42800, 42863];
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: async () => true}), 42832);
+  const all = async () => true;
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: all}), 42832);
   assert.deepEqual(ice, [42832, 42863]);
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.99, free: async () => true}), 42800, 'only 1 port left above 42863');
-  const taken = new Set([42833, 42834]);
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: async p => !taken.has(p)}), 42832);
-  const starts = new Set();
-  for (let i = 0; i < 20; i++) starts.add(await randomizeStart(ice, [42800, 42863], {free: async () => true}));
-  assert.ok(starts.size > 1, 'different links start at different ports');
+  const taken = new Set([42832, 42833]);
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: async p => !taken.has(p)}), 42834);
+  // Near the top it used to fall back to the bottom of the range, making 42800 about 8 times as likely as
+  // any other port. Now the top ports are used, and a scan past the top wraps to the bottom.
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.99, free: all}), 42863);
+  assert.deepEqual(ice, [42863, 42863]);
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.99, free: async p => p !== 42863}), 42800);
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.95, free: async p => p < 42805}), 42800, 'wraps past the top');
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.95, free: async p => p === 42830}), 42830, 'wraps and keeps scanning');
+  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: async () => false}), 42800, 'none free');
+  assert.deepEqual(ice, [42800, 42863]);
+  // With every port free, each random point maps to its own port: every port is equally likely.
+  const counts = new Map();
+  for (let k = 0; k < 64; k++) {
+    const port = await randomizeStart(ice, [42800, 42863], {random: () => (k + 0.5) / 64, free: all});
+    counts.set(port, (counts.get(port) ?? 0) + 1);
+  }
+  assert.equal(counts.size, 64);
+  assert.ok([...counts.values()].every(n => n === 1));
 });

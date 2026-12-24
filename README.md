@@ -605,9 +605,9 @@ UDP observed".
 further steps, but any program on this computer that listens on those 64 UDP
 ports can receive inbound traffic through it. The range sits below the Windows dynamic port range
 (49152 and up), so other programs' random ports never land in it. Each new
-link starts at a random port in the range (or at its start when fewer than
-eight ports are free from there), so computers behind the same router rarely
-use the same port. Each link
+link uses the first free port found scanning from a random port in the range,
+wrapping from the top to the bottom, so every port is equally likely and
+computers behind the same router rarely use the same port. Each link
 uses one port per local IPv4 address; when the range is used up, invitations
 and joins fail with "No free UDP port in Agent Chat's firewall port range
 ...".

@@ -75,15 +75,20 @@ export async function bindInRange(create, address, [min, max]) {
   throw Error(`No free UDP port in ${PORTS_ENV}`);
 }
 
-// Sets ice[0], the first port werift tries for new ICE sockets (it scans up to ice[1]), to a random port in
-// [min, max], so hosts sharing one range behind the same router rarely bind, and get mapped to, the same
-// port. Falls back to min when fewer than need ports are free from there. Call under the gather lock.
-export async function randomizeStart(ice, [min, max], {random = Math.random, need = 8, free = port => attempt(() => dgram.createSocket('udp4'), '0.0.0.0', port).then(s => s ? new Promise(r => s.close(() => r(true))) : false)} = {}) {
-  const start = min + Math.floor(random() * (max - min + 1));
-  let count = 0;
-  for (let port = start; port <= max && count < need; port++) if (await free(port)) count++;
-  ice[0] = count >= need ? start : min;
+// Sets ice[0], the first port werift tries for new ICE sockets (it scans up to ice[1]), to the first free
+// port found scanning [min, max] cyclically from a random port, so every port in the range is equally likely
+// and hosts sharing one range behind the same router rarely bind, and get mapped to, the same port. werift
+// scans only upwards, so the wrap happens here; it binds the returned port, even max ([max, max] gathers
+// fine). With no free port it starts at min, and werift reports the full range. Call under the gather lock.
+export async function randomizeStart(ice, [min, max], {random = Math.random, free = port => attempt(() => dgram.createSocket('udp4'), '0.0.0.0', port).then(s => s ? new Promise(r => s.close(() => r(true))) : false)} = {}) {
+  const size = max - min + 1;
+  const offset = Math.min(size - 1, Math.floor(random() * size));
+  ice[0] = min;
   ice[1] = max;
+  for (let i = 0; i < size; i++) {
+    const port = min + (offset + i) % size;
+    if (await free(port)) { ice[0] = port; break; }
+  }
   return ice[0];
 }
 
