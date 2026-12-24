@@ -486,7 +486,9 @@ export function createChat(notify, confirmFile, sessionRoot) {
     if (a.guest === me && !member) {
       const inviter = a.inviterName ?? 'the inviter';
       announcement = `💬 Join ${timedOut ? 'timed out' : 'failed'}: you did not join the chat with ${inviter}. Ask ${inviter} for a fresh invitation, then run \`/agent-chat join ${joiningName} <invitation-code>\`.`;
-    } else if (a.inviter === me)
+    } else if (a.inviter === me && outcome === 'roster mismatch')
+      announcement = `💬 ${a.guestName} did not join: ${reason}`;
+    else if (a.inviter === me)
       announcement = `💬 ${a.guestName} did not join: ${timedOut ? 'the connection timed out' : 'admission failed'}. Run \`/agent-chat invite\` and send them a fresh invitation.`;
     event({status: reason, failure: lastFailure, ...(announcement && {announcement})});
     queueMicrotask(pump);
@@ -583,8 +585,10 @@ export function createChat(notify, confirmFile, sessionRoot) {
       const nameHeld = held().has(tag(guestName));
       if (m.guest === me || find(m.guest) || nameHeld || live().length >= 7)
         return send(l, {kind: 'reject', tx: m.tx, ...(nameHeld && {held: true})});
-      if (admission || m.snapshot !== snapshot())
-        return send(l, {kind: 'reject', tx: m.tx, busy: true, round: m.round});
+      if (admission) return send(l, {kind: 'reject', tx: m.tx, busy: true, round: m.round});
+      // A different roster is not contention: say who this member sees, so the inviter can report the gap.
+      if (m.snapshot !== snapshot())
+        return send(l, {kind: 'reject', tx: m.tx, busy: true, round: m.round, roster: [me, ...live().map(p => p.peer)]});
       // Let the inviter's authoritative timeout arrive before the local watchdog.
       const locked = lock(m.tx, l.peer, m.guest, guestName, live().length + 1, negotiation + 5000);
       locked.round = m.round;
@@ -609,6 +613,13 @@ export function createChat(notify, confirmFile, sessionRoot) {
     if (me === inviter) {
       if (m.kind === 'reject' && m.busy && l.member) {
         if (!a.begin || a.round !== m.round) return;
+        // A roster mismatch can be a leave still propagating, so it is retried briefly; one that persists is a
+        // lost link between members, which is never repaired, so the join fails with the members involved.
+        if (Array.isArray(m.roster) && m.roster.length <= 8 && m.roster.every(id) && (a.link.rosterRejects = (a.link.rosterRejects ?? 0) + 1) > 3) {
+          const missing = [me, ...live().map(p => p.peer)].filter(p => !m.roster.includes(p)).map(p => p === me ? name : find(p)?.name ?? 'a member');
+          return abort(`${l.name} is not connected to ${missing.length ? missing.join(', ') : 'the same members as you'}, so the room's connections are incomplete and nobody new can join. Ask ${missing.length ? `${l.name} or ${missing.join(' or ')}` : l.name} to leave and rejoin with a fresh invitation, then invite again.`,
+            undefined, 'roster mismatch');
+        }
         clearTimeout(a.timer);
         admission = undefined;
         for (const p of live()) control(p, {kind: 'withdraw', tx, round: a.round});

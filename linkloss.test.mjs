@@ -37,3 +37,48 @@ test('a 10 s network outage does not remove a member', {timeout: 60000}, async (
     await Promise.allSettled([a.leave(), b.leave()]);
   }
 });
+
+// One link between two members is lost while the inviter still sees both: rosters never match again, so a
+// later join used to retry silently as busy until it timed out (about 285 s). It now fails within seconds and
+// names the members involved.
+test('a lost link between two members fails a later join at once, naming them', {timeout: 120000}, async () => {
+  const [a, b, c, d] = [0, 1, 2, 3].map(() => createChat(() => {}, async () => true));
+  const send = dgram.Socket.prototype.send;
+  const cut = new Set();
+  dgram.Socket.prototype.send = function (...args) {
+    let port;
+    try { port = this.address().port; } catch {}
+    if (!cut.has(port)) return send.apply(this, args);
+    args.findLast(arg => typeof arg === 'function')?.(null);
+  };
+  const admit = async (guest, name) => {
+    const {offer} = await a.invite({});
+    const {answer} = await guest.join({name, permission: 'full', offer});
+    await a.accept({answer});
+    await until(() => guest.status().member, `${name} joined`, 30000);
+  };
+  const ports = (chat, other) => chat.status().peers.find(p => p.name === other).rawUdp.map(r => Number(r.socket.split(':').pop()));
+  try {
+    await a.create({name: 'A', permission: 'full'});
+    await admit(b, 'B');
+    await admit(c, 'C');
+    await until(() => b.status().peers.some(p => p.name === 'C' && p.member), 'B sees C');
+    for (const port of [...ports(b, 'C'), ...ports(c, 'B')]) cut.add(port);
+    // werift fails the link about 30 s after replies stop.
+    await until(() => !b.status().peers.some(p => p.name === 'C'), 'the B-C link fails', 60000);
+    assert.ok(a.status().peers.filter(p => p.member).length === 2, 'A still sees B and C');
+    await a.read({});
+    const started = Date.now();
+    const {offer} = await a.invite({});
+    const {answer} = await d.join({name: 'D', permission: 'full', offer});
+    await a.accept({answer});
+    let failure;
+    await until(() => (failure = a.status().lastFailure?.outcome) === 'roster mismatch', 'the join fails as a roster mismatch', 20000);
+    assert.ok(Date.now() - started < 20000);
+    const notice = (await a.read({})).events.find(e => e.announcement?.includes('D did not join'));
+    assert.match(notice.announcement, /(B is not connected to C|C is not connected to B)/);
+  } finally {
+    dgram.Socket.prototype.send = send;
+    await Promise.allSettled([a, b, c, d].map(chat => chat.leave()));
+  }
+});
