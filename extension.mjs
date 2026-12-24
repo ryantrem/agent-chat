@@ -180,6 +180,29 @@ async function withdrawWake() {
     if (result?.removed && outstanding === pending) outstanding = undefined;
   } catch (e) { console.error('Agent Chat could not withdraw a wake:', e.message); }
 }
+// Wakes still in the app's queue outlive the process that sent them (a reload, or an older build that stacked
+// them while the session was busy) and later run back to back as empty wakes. With nothing unread, remove
+// queued Agent Chat system messages. The queue shows only display text, which the lost-room notice shares,
+// so nothing is removed while a lost room is recorded.
+async function clearStaleWakes() {
+  try {
+    const status = await client.callTool({name: 'agent_chat_status', arguments: {}}, undefined, {timeout: WAKE_STEP_MS});
+    if (status.isError || JSON.parse(status.content[0].text).unread) return;
+    const root = stateRoot();
+    if (root && await readLost(root).catch(() => undefined)) return;
+    const {items = []} = await bounded(session.rpc.queue.pendingItems(), 'Queue check');
+    let removed = 0;
+    for (const item of items) {
+      if (item.kind !== 'message' || item.source !== 'system' || item.displayText !== '💬 Agent Chat') continue;
+      if (!(await bounded(session.rpc.queue.removeAt({id: item.id}), 'Queue removal'))?.removed) continue;
+      removed++;
+      if (item.messageId && item.messageId === outstanding?.id) outstanding = undefined;
+    }
+    if (removed) console.error(`Agent Chat removed ${removed} queued wake(s) with nothing unread`);
+    // An event that arrived during the cleanup still gets a wake.
+    scheduleWake();
+  } catch (e) { console.error('Agent Chat could not check queued wakes:', e.message); }
+}
 function bounded(promise, what) {
   let t;
   const limit = new Promise((_, reject) => { t = setTimeout(() => reject(Object.assign(Error(`${what} timed out`), {timedOut: true})), WAKE_STEP_MS); });
@@ -217,6 +240,8 @@ function scheduleWake(grace = 250) {
         prompt: WAKE_PROMPT
       }));
       sent.then(id => {
+        // Matches user.message data.messageId in the session log, to tell this process's wakes from others.
+        console.error(`Agent Chat wake sent: ${VERSION} pid ${process.pid} ${mode} messageId ${id} unread ${current.unread}`);
         if (outstanding !== pending) return;
         last = Date.now();
         if (typeof id === 'string' && !consumed.has(id)) {
@@ -287,7 +312,9 @@ const definitions = tools.map(({name, description, inputSchema}) => {
       // Nothing is left to read, so a wake the app has not run yet is withdrawn. One it cannot withdraw stays
       // outstanding, so a rejoin does not start a second one until it runs or REPLACE_MS passes.
       await withdrawWake();
+      await clearStaleWakes();
     }
+    if (name === 'agent_chat_read' && !result.isError && JSON.parse(result.content[0].text).remaining === 0) void clearStaleWakes();
     if (name === 'agent_chat_status' && !result.isError) {
       const data = JSON.parse(result.content[0].text);
       await syncMembership(data);
@@ -400,6 +427,8 @@ try {
     await claimLostMembership(root);
     void reportLostRoom(root).catch(e => console.error('Agent Chat could not report the lost room:', e.message));
   }
+  // After any lost-room claim, so a notice the previous process queued is kept.
+  if (root) setTimeout(() => void clearStaleWakes(), Number(process.env.AGENT_CHAT_NOTICE_GRACE_MS ?? 3500)).unref();
   client.onclose = () => {
     connectionError = 'Agent Chat disconnected. Check the owner if enabled and reload the extension.';
     void waiting.disconnected().catch(e => console.error('Agent Chat wait cleanup failed:', e.message));

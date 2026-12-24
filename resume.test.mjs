@@ -25,8 +25,15 @@ export async function joinSession({tools}) {
   process.stdin.setEncoding('utf8').on('data', chunk => {
     buffer += chunk;
     for (let i; (i = buffer.indexOf('\\n')) >= 0;) {
-      const {id, name, args, hangNext, hold, queue, release, drop} = JSON.parse(buffer.slice(0, i));
+      const {id, name, args, hangNext, hold, queue, release, drop, leftover} = JSON.parse(buffer.slice(0, i));
       buffer = buffer.slice(i + 1);
+      // Wakes an earlier process queued (same display text, older prompt), next to the user's own message.
+      if (leftover) {
+        globalThis.queued ??= [];
+        for (let n = 0; n < leftover; n++) globalThis.queued.push([{source: 'system', displayPrompt: '💬 Agent Chat', prompt: 'older wake'}, 'old' + ++ids]);
+        globalThis.queued.push([{source: 'user', prompt: 'user message'}, 'user' + ++ids]);
+        continue;
+      }
       if (hangNext) { globalThis.hangNext = true; continue; }
       if (hold) { globalThis.held = []; continue; }
       if (queue) { globalThis.queued = []; continue; }
@@ -62,6 +69,16 @@ export async function joinSession({tools}) {
       async register() { return {task: {id: 'task', sequence: 0, status: 'running'}}; },
       async update({update}) { return {task: {status: update.kind}}; }
     }, queue: {
+      async pendingItems() {
+        return {steeringMessages: [], items: (globalThis.queued ?? []).map(([m, messageId]) =>
+          ({id: 'q-' + messageId, messageId, kind: 'message', displayText: m.displayPrompt ?? m.prompt, source: m.source}))};
+      },
+      async removeAt({id}) {
+        const i = globalThis.queued?.findIndex(([, messageId]) => 'q-' + messageId === id) ?? -1;
+        if (i < 0) return {removed: false};
+        emit({removed: globalThis.queued.splice(i, 1)[0][1]});
+        return {removed: true};
+      },
       // Like the app: only an unchanged message that is still queued can be withdrawn.
       async withdrawMessage({messageId, expectedPrompt}) {
         const i = globalThis.queued?.findIndex(([m, id]) => id === messageId && m.prompt === expectedPrompt) ?? -1;
@@ -515,6 +532,48 @@ test('wakes queued while busy are not stacked, and none follow leave', win, asyn
     assert.equal(queued.length, 2, 'no wake is queued after leave');
   } finally {
     await guest?.close().catch(() => {});
+    if (child) { child.kill(); await once(child, 'exit'); }
+    await rm(home, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
+// 228da02e on win2: empty wakes kept running after reload, likely wakes an earlier process had queued. With
+// nothing unread, queued Agent Chat wakes are removed at startup and after a read that empties the inbox.
+test('leftover queued wakes are removed at startup and after an empty read', win, async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-leftover-')));
+  const id = '0bb00000-0000-4000-8000-000000000007';
+  const root = join(home, '.copilot', 'session-state', id);
+  const env = {...process.env, HOME: home, USERPROFILE: home, FAKE_ROOT: root, FAKE_SESSION_ID: id,
+    AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '', AGENT_CHAT_NOTICE_GRACE_MS: '500'};
+  let child;
+  try {
+    await mkdir(root, {recursive: true});
+    const code = join(home, 'bundle');
+    await bundle(code);
+    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'inherit']});
+    const sends = [], removed = [], replies = new Map();
+    let next = 0;
+    createInterface({input: child.stdout}).on('line', line => {
+      const value = JSON.parse(line);
+      if (value.send) sends.push(value.send);
+      else if (value.removed) removed.push(value.removed);
+      else replies.get(value.id)?.(value.result);
+    });
+    const control = value => child.stdin.write(JSON.stringify(value) + '\n');
+    const until = async (ok, what) => { for (const end = Date.now() + 15000; !(await ok()); await sleep(100)) assert.ok(Date.now() < end, what); };
+    control({leftover: 3});
+    await until(() => removed.length === 3, 'startup removes the leftover wakes');
+    control({leftover: 2});
+    const reply = new Promise(resolve => replies.set(++next, resolve));
+    control({id: next, name: 'agent_chat_read', args: {}});
+    assert.equal(JSON.parse((await reply).textResultForLlm).remaining, 0);
+    await until(() => removed.length === 5, 'an empty read removes the queued wakes');
+    await sleep(1000);
+    assert.ok(removed.every(m => m.startsWith('old')), 'only Agent Chat wakes are removed');
+    control({release: true});
+    await until(() => sends.length === 2, 'the user messages still run');
+    assert.ok(sends.every(m => m.source === 'user'));
+  } finally {
     if (child) { child.kill(); await once(child, 'exit'); }
     await rm(home, {recursive: true, force: true}).catch(() => {});
   }
