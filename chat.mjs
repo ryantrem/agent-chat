@@ -255,6 +255,15 @@ export function createChat(notify, confirmFile, sessionRoot) {
     check(!held().has(tag(value)), inUse);
   }
   const snapshot = () => hash(JSON.stringify([room, [me, ...live().map(l => l.peer)].sort(), [...reserved].sort()]));
+  // Votes compare live membership only. Reserved names are history (an admission one member committed and
+  // another aborted leaves them different) and are merged instead, so they never block a join on their own.
+  const membership = () => hash(JSON.stringify([room, [me, ...live().map(l => l.peer)].sort()]));
+  const validTaken = taken => Array.isArray(taken) && taken.length < 256 && taken.every(t => typeof t === 'string' && /^[a-f0-9]{64}$/.test(t));
+  function mergeTaken(taken) {
+    if (!validTaken(taken)) return;
+    const extra = taken.filter(t => !reserved.has(t));
+    if (reserved.size + extra.length < 256) for (const t of extra) reserved.add(t);
+  }
   function event(data) {
     if (inbox.length === 100) { inbox.shift(); dropped++; }
     inbox.push(data);
@@ -545,6 +554,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     }
     l.peer = l.guest;
     l.tx = l.invite;
+    const members = membership();
     const a = lock(l.tx, me, l.peer, l.name, others.length + 1);
     a.age = l.age;
     a.queuedSeconds = seconds(l.accepted);
@@ -553,7 +563,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     a.begin = async () => {
       a.begin = undefined;
       try {
-        check(current === snapshot(), 'Roster changed during vote');
+        check(members === membership(), 'Roster changed during vote');
         await remote(l.pc, l.answer, 'answer');
         delete l.answer;
         if (admission === a && links.has(l)) maintainChecks(l);
@@ -564,7 +574,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     if (!others.length) return void a.begin();
     a.round = randomUUID();
     for (const p of others) control(p, {kind: 'prepare', tx: l.tx, round: a.round,
-      guest: l.peer, name: l.name, snapshot: current});
+      guest: l.peer, name: l.name, snapshot: members, taken: [...reserved]});
   }
   function enqueue(l, first = false) {
     if (first) queue.unshift(l);
@@ -587,12 +597,13 @@ export function createChat(notify, confirmFile, sessionRoot) {
         return send(l, {kind: 'reject', tx: m.tx, ...(nameHeld && {held: true})});
       if (admission) return send(l, {kind: 'reject', tx: m.tx, busy: true, round: m.round});
       // A different roster is not contention: say who this member sees, so the inviter can report the gap.
-      if (m.snapshot !== snapshot())
+      if (m.snapshot !== membership())
         return send(l, {kind: 'reject', tx: m.tx, busy: true, round: m.round, roster: [me, ...live().map(p => p.peer)]});
+      mergeTaken(m.taken);
       // Let the inviter's authoritative timeout arrive before the local watchdog.
       const locked = lock(m.tx, l.peer, m.guest, guestName, live().length + 1, negotiation + 5000);
       locked.round = m.round;
-      return send(l, {kind: 'vote', tx: m.tx, round: m.round});
+      return send(l, {kind: 'vote', tx: m.tx, round: m.round, taken: [...reserved]});
     }
     const a = admission;
     if (!a || m.tx !== a.tx) return; // Late response to an expired or cancelled attempt.
@@ -635,6 +646,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       if (m.kind === 'vote' && l.member) {
         if (!a.begin || (m.round !== undefined && a.round !== m.round)) return;
         a.votes.add(l.peer);
+        mergeTaken(m.taken);
         if (a.votes.size === a.count - 1) void a.begin();
         return;
       }
