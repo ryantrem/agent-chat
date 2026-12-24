@@ -168,7 +168,7 @@ function fileAnnouncement(file) {
 function statusMarkdown(result) {
   const ver = v => v === 'unknown' ? 'version unknown (older build)' : `Agent Chat ${v}${v !== result.version ? ' - differs from yours' : ''}`;
   const names = result.member ? [`${result.name} (you) - ${describeLevel(result.permission)}`,
-    ...result.peers.filter(p => p.member && p.direct).map(p => `${p.name} - ${describeLevel(p.permission)} - ${ver(p.version)}`)] : [];
+    ...result.peers.filter(p => p.member && p.direct).map(p => `${p.name} - ${describeLevel(p.permission)} - ${ver(p.version)}${p.reconnecting ? ' - reconnecting' : ''}`)] : [];
   const invites = result.pendingInvites.filter(i => i.offer);
   return [
     '💬 **Agent Chat**',

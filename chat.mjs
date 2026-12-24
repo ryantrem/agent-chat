@@ -379,8 +379,11 @@ export function createChat(notify, confirmFile, sessionRoot) {
     links.add(l);
     l.timer = setTimeout(() => close(l, 'Direct connection timed out; no relay'), negotiation);
     pc.iceConnectionStateChange.subscribe(() => { l.pair ??= selected(pc); });
+    // werift reports disconnected after about 6 s without replies and recovers on its own, or fails after
+    // about 30 s; only failed or closed ends the link, so a brief network blip does not remove a member.
     pc.connectionStateChange.subscribe(state => {
-      if (['failed', 'closed', 'disconnected'].includes(state)) close(l, `Direct connection ${state}; no relay`);
+      l.reconnecting = state === 'disconnected';
+      if (['failed', 'closed'].includes(state)) close(l, `Direct connection ${state}; no relay`);
     });
     l.ready = (async () => {
       // Gathering binds the ICE sockets; with a fixed range, one gather at a time picks free ports.
@@ -720,7 +723,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     peers: [...links].filter(l => l.peer).map(l => {
       const ice = l.pc.iceTransports[0]?.connection;
       if (ice) l.raw = watchRawSockets(ice, l.raw);
-      return {peer: l.peer, name: l.name, member: !!l.member, permission: l.permission ?? 'unknown', version: l.version ?? 'unknown', direct: l.open ? direct(l.pc) : false, rawUdp: rawReport(l.raw)};
+      return {peer: l.peer, name: l.name, member: !!l.member, permission: l.permission ?? 'unknown', version: l.version ?? 'unknown', direct: l.open ? direct(l.pc) : false, ...(l.reconnecting && {reconnecting: true}), rawUdp: rawReport(l.raw)};
     }),
     files: files.list(), unread: inbox.length + files.waiting(),
     upnp: upnpStatus(),
