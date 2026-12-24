@@ -61,6 +61,15 @@ export async function joinSession({tools}) {
     rpc: {tasks: {
       async register() { return {task: {id: 'task', sequence: 0, status: 'running'}}; },
       async update({update}) { return {task: {status: update.kind}}; }
+    }, queue: {
+      // Like the app: only an unchanged message that is still queued can be withdrawn.
+      async withdrawMessage({messageId, expectedPrompt}) {
+        const i = globalThis.queued?.findIndex(([m, id]) => id === messageId && m.prompt === expectedPrompt) ?? -1;
+        if (i < 0) return {removed: false, interrupted: false};
+        globalThis.queued.splice(i, 1);
+        emit({withdrawn: messageId});
+        return {removed: true, interrupted: false};
+      }
     }}
   };
 }`;
@@ -440,7 +449,7 @@ test('a held wake send still counts after leave and rejoin', win, async () => {
 
 // win2 on e05b08c1: while the session was busy, each 30 s recheck queued another wake (send settles on queue
 // admission), and after leave they all ran as empty wakes seconds apart. Now a queued wake counts as
-// outstanding until the app consumes it; only a wake dropped from the queue is replaced.
+// outstanding until the app consumes it, only a wake dropped from the queue is replaced, and leave withdraws it.
 test('wakes queued while busy are not stacked, and none follow leave', win, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-queued-')));
   const id = '0bb00000-0000-4000-8000-000000000006';
@@ -454,12 +463,13 @@ test('wakes queued while busy are not stacked, and none follow leave', win, asyn
     const code = join(home, 'bundle');
     await bundle(code);
     child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'inherit']});
-    const sends = [], queued = [], replies = new Map();
+    const sends = [], queued = [], withdrawn = [], replies = new Map();
     let next = 0;
     createInterface({input: child.stdout}).on('line', line => {
       const value = JSON.parse(line);
       if (value.send) sends.push(value.send);
       else if (value.queuedSend) queued.push(value.queuedSend);
+      else if (value.withdrawn) withdrawn.push(value.withdrawn);
       else replies.get(value.id)?.(value.result);
     });
     const control = value => child.stdin.write(JSON.stringify(value) + '\n');
@@ -495,12 +505,14 @@ test('wakes queued while busy are not stacked, and none follow leave', win, asyn
     await sleep(3000);
     assert.equal(queued.length, 2);
 
-    // After leave there is nothing to read; the queued wake runs once, and nothing follows it.
+    // After leave there is nothing to read: the queued wake is withdrawn, so no wake runs when the session
+    // frees up, and none is queued later.
     await host('agent_chat_leave');
+    assert.equal(withdrawn.length, 1, 'leave withdraws the queued wake');
     control({release: true});
-    await until(() => sends.length === 1, 'the queued wake runs');
     await sleep(4000);
-    assert.equal(sends.length + queued.length, 3, 'no further wakes after leave');
+    assert.equal(sends.length, 0, 'no wake runs after leave');
+    assert.equal(queued.length, 2, 'no wake is queued after leave');
   } finally {
     await guest?.close().catch(() => {});
     if (child) { child.kill(); await once(child, 'exit'); }
