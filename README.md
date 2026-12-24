@@ -626,7 +626,10 @@ UPnP discovery sockets also stay inside the range.
 - **Invitation expired** means no timely acceptance. **Post-accept timeout**
   means the inviter's separate 45-second budget ran out. It includes roster
   votes, the direct link, all introductions and readiness. Existing members
-  allow another five seconds for the inviter's result. The guest measures
+  allow another five seconds for the inviter's result. In rooms of three or
+  more members every window grows by 10 seconds per extra member, because the
+  guest gathers its connections in the fixed port range one at a time; each
+  gather is limited to 10 seconds, and a cancelled link never gathers. The guest measures
   from join, not accept: without a link they cannot tell if acceptance occurred.
 - A join that fails or times out before admission clears itself. The guest
   sees one notice that it did not join, with the retry command. The inviter

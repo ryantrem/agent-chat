@@ -16,11 +16,15 @@ const root = dataRoot();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const id = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
 const check = (ok, message = 'Invalid peer data') => { if (!ok) throw Error(message); };
-// Tests may shorten the windows: AGENT_CHAT_TEST_TIMING="lifetime,negotiation,queueWindow" in ms.
+// Tests may shorten the windows: AGENT_CHAT_TEST_TIMING="lifetime,negotiation,queueWindow,gatherLimit" in ms.
 const testTiming = process.env.AGENT_CHAT_TEST_TIMING?.split(',').map(Number);
 const lifetime = testTiming?.[0] || 600000;
 const negotiation = testTiming?.[1] || 45000;
 const queueWindow = testTiming?.[2] || 6 * negotiation + 15000;
+// Longest one ICE gather may hold the gather lock (a STUN gather takes about 5 s). A guest gathers its
+// offers to existing members one at a time, so each admission window grows by this per extra member.
+const gatherLimit = testTiming?.[3] || 10000;
+const meshBudget = count => gatherLimit * Math.max(0, count - 2);
 function validity(deadline) {
   if (!deadline) return {expiresInSeconds: null, expiryUnknown: true};
   const remaining = deadline - Date.now();
@@ -392,7 +396,8 @@ export function createChat(notify, confirmFile, sessionRoot) {
     });
     const l = {pc, peer, name: peerName, started: performance.now()};
     links.add(l);
-    l.timer = setTimeout(() => close(l, 'Direct connection timed out; no relay'), negotiation);
+    const expire = () => setTimeout(() => close(l, 'Direct connection timed out; no relay'), negotiation);
+    l.timer = expire();
     pc.iceConnectionStateChange.subscribe(() => { l.pair ??= selected(pc); });
     // werift reports disconnected after about 6 s without replies and recovers on its own, or fails after
     // about 30 s; only failed or closed ends the link, so a brief network blip does not remove a member.
@@ -402,7 +407,20 @@ export function createChat(notify, confirmFile, sessionRoot) {
     });
     l.ready = (async () => {
       // Gathering binds the ICE sockets; with a fixed range, one gather at a time picks free ports.
-      const gather = icePorts ? task => gatherInRange(async () => { await randomizeStart(icePorts, udpPorts.range); return task(); }) : task => task();
+      // A link cancelled while queued never gathers, and a gather that hangs releases the lock after
+      // gatherLimit and fails its link. Time spent queued does not count against the link's own window.
+      const connectTimer = l.timer;
+      const gather = task => (icePorts ? gatherInRange : run => run())(async () => {
+        check(links.has(l), 'Negotiation cancelled');
+        if (l.timer === connectTimer) { clearTimeout(l.timer); l.timer = expire(); }
+        if (icePorts) await randomizeStart(icePorts, udpPorts.range);
+        let limit;
+        try {
+          return await Promise.race([task(), new Promise((_, reject) => {
+            limit = setTimeout(() => reject(Error('ICE gathering timed out')), gatherLimit);
+          })]);
+        } finally { clearTimeout(limit); }
+      });
       if (offer === undefined) {
         bind(l, pc.createDataChannel('agent-chat-v3'));
         await gather(async () => pc.setLocalDescription(await pc.createOffer()));
@@ -562,7 +580,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     l.peer = l.guest;
     l.tx = l.invite;
     const members = membership();
-    const a = lock(l.tx, me, l.peer, l.name, others.length + 1);
+    const a = lock(l.tx, me, l.peer, l.name, others.length + 1, negotiation + meshBudget(others.length + 1));
     a.age = l.age;
     a.queuedSeconds = seconds(l.accepted);
     l.started = a.started;
@@ -609,7 +627,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
         return send(l, {kind: 'reject', tx: m.tx, busy: true, round: m.round, roster: [me, ...live().map(p => p.peer)]});
       mergeTaken(m.taken);
       // Let the inviter's authoritative timeout arrive before the local watchdog.
-      const locked = lock(m.tx, l.peer, m.guest, guestName, live().length + 1, negotiation + 5000);
+      const locked = lock(m.tx, l.peer, m.guest, guestName, live().length + 1, negotiation + 5000 + meshBudget(live().length + 1));
       locked.round = m.round;
       return send(l, {kind: 'vote', tx: m.tx, round: m.round, taken: [...reserved]});
     }
@@ -867,7 +885,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       l.tx = data.invite;
       l.deadline = Math.min(data.deadline ?? Infinity, Date.now() + lifetime);
       const refresh = data.refresh === true;
-      const end = l.deadline + negotiation + (refresh ? queueWindow : 0);
+      const end = l.deadline + negotiation + meshBudget(data.count) + (refresh ? queueWindow : 0);
       const joining = lock(l.tx, data.from, me, name, data.count, end - Date.now());
       joining.inviterName = data.name;
       joining.awaitRoster = refresh;
