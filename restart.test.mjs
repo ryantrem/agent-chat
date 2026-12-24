@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -18,6 +18,10 @@ const { STATE_FILE } = await import('./resume.mjs');
 // Child mode: one participant in its own process, driven over IPC, so it can be killed like Copilot does.
 if (process.argv[2] === 'participant') {
   const chat = createChat(() => {}, async () => true);
+  // Killed within milliseconds of reconnecting, before anything after the resume can be agreed or saved.
+  if (process.argv[3] === 'die-on-resume') setInterval(() => {
+    if (chat.status().peers.some(p => p.direct && !p.reconnecting)) process.kill(process.pid, 'SIGKILL');
+  }, 1);
   process.on('message', async ({n, method, args}) => {
     try { process.send({n, result: await chat[method](args ?? {})}); }
     catch (e) { process.send({n, error: e.message}); }
@@ -25,8 +29,8 @@ if (process.argv[2] === 'participant') {
   process.send({ready: true});
 } else {
   const until = async (ok, what, ms = 60000) => { for (const end = Date.now() + ms; !(await ok()); await sleep(200)) assert.ok(Date.now() < end, what); };
-  function participant() {
-    const child = fork(fileURLToPath(import.meta.url), ['participant'], {stdio: 'inherit'});
+  function participant(mode) {
+    const child = fork(fileURLToPath(import.meta.url), ['participant', ...(mode ? [mode] : [])], {stdio: 'inherit'});
     const waiting = new Map();
     let n = 0;
     const ready = new Promise(resolve => child.on('message', m => {
@@ -194,6 +198,68 @@ if (process.argv[2] === 'participant') {
     }
   });
 
+  // A restart can land right after a resume connects, before either side could agree or save anything more. Every
+  // later resume must still reconnect, so nothing a resume needs may depend on what happens after it.
+  test('restarts right after each resume still reconnect', {timeout: 240000}, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
+    const a = createChat(() => {}, async () => true);
+    let b = participant();
+    const all = [b];
+    try {
+      await b.ready;
+      await b.call('useState', {dir});
+      await a.create({name: 'A', permission: 'full'});
+      const {offer} = await a.invite({});
+      const {answer} = await b.call('join', {name: 'B', permission: 'full', offer});
+      await a.accept({answer});
+      await until(async () => (await b.call('status')).member, 'B joined');
+      await until(() => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]?.theirs; } catch { return false; } }, 'tickets agreed');
+      await sleep(2000);
+      for (let round = 1; round <= 4; round++) {
+        const last = round === 4;
+        b.child.kill('SIGKILL');
+        await sleep(500);
+        b = participant(last ? undefined : 'die-on-resume');
+        all.push(b);
+        await b.ready;
+        const restarted = Date.now();
+        const exited = new Promise(resolve => b.child.on('exit', resolve));
+        assert.equal((await b.call('useState', {dir})).restored, true, `round ${round} restored`);
+        if (!last) {
+          // The child kills itself the moment its link to A is back.
+          await Promise.race([exited, sleep(30000).then(() => assert.fail(`round ${round} never reconnected`))]);
+          console.error(`round ${round} reconnected and was killed after`, Date.now() - restarted, 'ms');
+          continue;
+        }
+        await until(async () => (await b.call('status')).peers.some(p => p.name === 'A' && p.direct && !p.reconnecting) &&
+          a.status().peers.some(p => p.name === 'B' && p.direct && !p.reconnecting), 'final restart reconnected', 60000);
+        console.error('final restart reconnected in', Date.now() - restarted, 'ms');
+        assert.ok(Date.now() - restarted < 25000, `final restart took ${Date.now() - restarted} ms`);
+        await b.call('send', {to: '@A', text: 'still here'});
+        await until(() => a.status().unread, 'message after the restarts');
+        assert.ok((await a.read({})).events.some(e => e.text === 'still here'));
+      }
+    } finally {
+      for (const p of all) p.child.kill('SIGKILL');
+      await a.leave();
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
+  // A room saved by a build before resume generations cannot be resumed: the chat is told, not left in an empty room.
+  test('a room saved by an older build is reported lost', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
+    const chat = createChat(() => {}, async () => true);
+    try {
+      writeFileSync(join(dir, STATE_FILE), JSON.stringify({v: 1, pid: 1, room: '11111111-2222-3333-4444-555555555555', me: '66666666-7777-8888-9999-000000000000', name: 'B', links: []}));
+      assert.equal(chat.useState({dir}).restored, false);
+      const {events} = await chat.read({});
+      assert.match(events[0].announcement, /updated and cannot resume.*\/agent-chat join B <chat\|read\|full> <invitation-code>/);
+      assert.equal(chat.status().member, false);
+      await sleep(100);
+      assert.equal(existsSync(join(dir, STATE_FILE)), false);
+    } finally { rmSync(dir, {recursive: true, force: true}); }
+  });
+
   // A member that never comes back is reported once, after the resume window, as before.
   test('a killed participant that does not return is dropped after the resume window', {timeout: 120000}, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-')), aDir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
@@ -218,7 +284,7 @@ if (process.argv[2] === 'participant') {
       // The failed resume leaves evidence: in status, and in a file that outlives the room.
       const failure = a.status().lastResumeFailure;
       assert.equal(failure.peer, 'B');
-      assert.ok(failure.attempts > 0 && failure.last.stage && failure.last.mineGen >= 1 && Array.isArray(failure.last.pairs), JSON.stringify(failure));
+      assert.ok(failure.attempts > 0 && failure.last.stage && Number.isInteger(failure.last.gen) && Array.isArray(failure.last.pairs), JSON.stringify(failure));
       await a.leave();
       assert.equal(JSON.parse(readFileSync(join(aDir, 'agent-chat-resume-failure-v1.json'), 'utf8')).peer, 'B');
     } finally {

@@ -11,7 +11,7 @@ import { dropReflexive, mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
 import { PORTS_ENV, configuredPorts, randomizeStart, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
-import { attempt, clearState, iceOf, identity, rotate, writeFailure, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
+import { attempt, clearState, iceOf, identity, writeFailure, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
 
 const root = dataRoot();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -297,14 +297,14 @@ export function createChat(notify, confirmFile, sessionRoot) {
   // Everything needed to resume this room after the process is killed: identity, roster, each link's agreed
   // resume identities, sequence numbers with unacknowledged messages, and the unread inbox.
   const linkState = l => ({peer: l.peer, name: l.name, permission: l.permission, fileMode: l.fileMode, version: l.version, streaming: l.streaming,
-    reclaim: l.reclaim, mine: l.mine, theirs: l.theirs, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? []});
+    reclaim: l.reclaim, mine: l.mine, theirs: l.theirs, gen: l.gen ?? 0, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? []});
   function saveNow() {
     clearTimeout(saveTimer);
     saveTimer = undefined;
     if (!stateDir || leaving) return;
     if (!member) return void clearState(stateDir);
     try {
-      writeState(stateDir, {v: 1, pid: process.pid, room, me, name, permission, fileMode, reserved: [...reserved], certificate: certificateSaved,
+      writeState(stateDir, {v: 2, pid: process.pid, room, me, name, permission, fileMode, reserved: [...reserved], certificate: certificateSaved,
         links: [...live().filter(l => l.mine && l.theirs), ...away.values()].map(linkState), inbox, dropped});
     } catch (e) { console.error('Agent Chat could not save room state:', e.message); }
   }
@@ -350,9 +350,12 @@ export function createChat(notify, confirmFile, sessionRoot) {
     // Closing a connection whose peer is gone can stall; its port is retried after at most a few seconds.
     await Promise.race([after, new Promise(resolve => setTimeout(resolve, 3000))]);
     while (away.get(rec.peer) === rec && !rec.abort.signal.aborted && rec.deadline > Date.now()) {
+      // The offering side saves each generation before its checks can use it (see attempt in resume.mjs).
+      if (me < rec.peer) { rec.gen = (rec.gen ?? 0) + 1; saveNow(); }
       try {
-        const {pc, dc} = await attempt({me, peer: rec.peer, mine: rec.mine, theirs: rec.theirs, certificate,
-          wait: Math.min(rec.deadline - Date.now(), me < rec.peer ? 5000 : 12000), signal: rec.abort.signal});
+        const {pc, dc} = await attempt({me, peer: rec.peer, mine: rec.mine, theirs: rec.theirs, gen: rec.gen ?? 0, certificate,
+          wait: Math.min(rec.deadline - Date.now(), me < rec.peer ? 5000 : 12000), signal: rec.abort.signal,
+          onGeneration: g => { rec.gen = g; saveNow(); }});
         if (away.get(rec.peer) === rec) return adopt(rec, pc, dc);
         return void pc.close().catch(() => {});
       } catch (e) {
@@ -361,7 +364,8 @@ export function createChat(notify, confirmFile, sessionRoot) {
         last = e.details ?? {error: e.message};
         // The extension log records the first failure and every tenth, so a failed resume leaves evidence.
         if (tries === 1 || tries % 10 === 0) console.error(`Agent Chat resume to ${rec.name}: attempt ${tries} failed ${JSON.stringify(last)}`);
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        // The peer already retried with a newer generation: take it up as soon as the port is free again.
+        await new Promise(resolve => setTimeout(resolve, /newer resume generation/.test(e.message) ? 200 : 1000));
       }
     }
     if (away.get(rec.peer) !== rec) return;
@@ -387,7 +391,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     restoring = undefined;
     const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
       permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim,
-      mine: rotate(rec.mine), theirs: rec.theirs, sent: rec.sent, got: rec.got, outbox: rec.outbox};
+      mine: rec.mine, theirs: rec.theirs, gen: rec.gen, sent: rec.sent, got: rec.got, outbox: rec.outbox};
     links.add(l);
     watchState(l);
     dc.onclose = () => close(l, 'direct channel closed');
@@ -400,7 +404,6 @@ export function createChat(notify, confirmFile, sessionRoot) {
       send(l, {kind: 'stream-v1', tx: randomUUID(), reclaim: true, permission, files: fileMode, version: VERSION});
       send(l, {kind: 'resume-hello', got: l.got ?? 0});
     } catch { return close(l, 'direct channel error'); }
-    void offerTicket(l);
     persist();
     queueMicrotask(pump);
   }
@@ -507,7 +510,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       // Kept once agreed: a resumed connection has no server-reflexive candidate to describe again.
       l.mine ??= identity(l.pc);
       if (!l.mine) return;
-      send(l, {kind: 'resume-ticket', ticket: publicTicket(l.mine, certificate)});
+      send(l, {kind: 'resume-seed', ticket: publicTicket(l.mine, certificate)});
       persist();
     } catch (e) { console.error('Agent Chat could not prepare link resume:', e.message); }
   }
@@ -907,7 +910,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
   }
   function receive(l, raw) {
     const sender = {from: l.name, fromId: l.peer};
-    if (!l.member && (typeof raw !== 'string' || ['text', 'file', 'end', 'stream-offer', 'resume-ticket'].includes(JSON.parse(raw).kind))) {
+    if (!l.member && (typeof raw !== 'string' || ['text', 'file', 'end', 'stream-offer', 'resume-seed'].includes(JSON.parse(raw).kind))) {
       check(admission && l.tx === admission.tx && l.open);
       // Commit frames arrive on separate channels; preserve ordered early data until local commit.
       l.early ??= [];
@@ -934,7 +937,8 @@ export function createChat(notify, confirmFile, sessionRoot) {
           announcement: `💬 ${l.name} now has ${describeFiles(m.files)}`});
       }
     }
-    else if (m.kind === 'resume-ticket') {
+    // Builds before resume generations sent 'resume-ticket', which this one ignores, as they ignore this.
+    else if (m.kind === 'resume-seed') {
       check(l.member && validTicket(m.ticket), 'Invalid resume ticket');
       l.theirs = m.ticket;
       persist();
@@ -1163,7 +1167,14 @@ export function createChat(notify, confirmFile, sessionRoot) {
       const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
       // Another live process of this chat still holds the room.
       if (Number.isSafeInteger(saved.pid) && saved.pid !== process.pid && alive(saved.pid)) { stateDir = undefined; return {restored: false, member, heldBy: saved.pid}; }
-      const valid = saved.v === 1 && id(saved.room) && id(saved.me) && typeof saved.name === 'string' && LEVELS.includes(saved.permission) &&
+      // A room saved by a build before resume generations cannot be resumed; say so instead of silently losing it.
+      if (saved.v === 1 && id(saved.room)) {
+        clearState(dir);
+        const lostName = typeof saved.name === 'string' && saved.name.length <= 64 ? saved.name : '<your-display-name>';
+        event({status: 'Room lost', announcement: `💬 Agent Chat was updated and cannot resume the room this chat was in, so it left the room. Ask a participant for a fresh invitation, then run \`/agent-chat join ${lostName} <chat|read|full> <invitation-code>\`.`});
+        return {restored: false, member};
+      }
+      const valid = saved.v === 2 && id(saved.room) && id(saved.me) && typeof saved.name === 'string' && LEVELS.includes(saved.permission) &&
         validTaken(saved.reserved) && saved.certificate && Array.isArray(saved.links) && saved.links.length <= 7 && Array.isArray(saved.inbox);
       if (!valid) { clearState(dir); return {restored: false, member}; }
       try { certificate = loadCertificate(saved.certificate); }
@@ -1176,7 +1187,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       inbox.push(...saved.inbox.slice(-100));
       dropped = Number.isSafeInteger(saved.dropped) ? saved.dropped : 0;
       const records = saved.links.filter(r => id(r.peer) && r.peer !== me && typeof r.name === 'string' && validTicket(r.theirs) &&
-        Number.isInteger(r.mine?.port) && typeof r.mine.ufrag === 'string' && typeof r.mine.pwd === 'string');
+        Number.isInteger(r.mine?.port) && typeof r.mine.seed === 'string' && (r.gen === undefined || Number.isSafeInteger(r.gen)));
       if (records.length) restoring = records.map(r => r.name);
       for (const r of records) {
         const rec = {...r, outbox: Array.isArray(r.outbox) ? r.outbox.slice(-OUTBOX) : [], deadline: Date.now() + resumeWindow, abort: new AbortController()};

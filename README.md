@@ -220,9 +220,13 @@ resume also covers a link that drops for a few seconds. File transfers in
 progress are not resumed; send the file again. `leave` deletes the saved room.
 Across different NATs the resume relies on the NAT keeping the same mappings,
 which most do for this short gap.
-Each resume agrees fresh identities for the next one, so restarts can follow each
-other. If a resume fails, the extension log records the stage it reached, the
-candidate pairs tried and each side's identity generation, and the session state
+Each resume uses a new generation of both members' connection identities,
+derived from secrets agreed once over the original link, and each member saves a
+generation before it can go live. So restarts can follow each other, even one
+right after a resume, with nothing to agree in between. A room saved by an older
+build cannot be resumed; the updated extension says so and leaves it. If a
+resume fails, the extension log records the stage it reached, the candidate
+pairs tried and the identity generation, and the session state
 directory keeps the last failure in `agent-chat-resume-failure-v1.json` (no
 credentials), which `leave` does not delete; `status` shows it as
 `lastResumeFailure`.

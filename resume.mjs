@@ -6,7 +6,7 @@
 // from those fixed identities on the same ports (whose NAT mappings are still fresh), with no new invitation and
 // nothing relayed. DTLS pins the agreed fingerprints, so only the original members can resume.
 import { RTCCertificate, RTCDtlsTransport, RTCPeerConnection } from 'werift';
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -23,8 +23,8 @@ export const saveCertificate = c => ({key: c.privateKey, pem: c.certPem, hash: c
 export const loadCertificate = s => new RTCCertificate(s.key, s.pem, s.hash);
 export const fingerprintOf = c => c.getFingerprints()[0].value;
 
-// This side's identity for resuming a live link: fresh ICE credentials and the port and candidates of the
-// selected pair, so the restarted side binds the same port and the peer already knows where to send checks.
+// This side's identity for resuming a live link: a secret seed for its ICE credentials and the port and candidates
+// of the selected pair, so the restarted side binds the same port and the peer already knows where to send checks.
 export function identity(pc) {
   const ice = iceOf(pc);
   const local = ice?.nominated?.localCandidate;
@@ -32,15 +32,21 @@ export function identity(pc) {
   const port = local.port;
   const candidates = ice.localCandidates.filter(c => c.port === port || (c.type === 'srflx' && c.relatedPort === port))
     .map(c => strip(c.toSdp())).filter(candidateLine).slice(0, 8);
-  return {...credentials(), gen: 1, port, candidates};
+  return {seed: randomBytes(24).toString('hex'), port, candidates};
 }
-const credentials = () => ({ufrag: randomBytes(6).toString('base64url').replace(/[-_]/g, 'a'), pwd: randomBytes(18).toString('base64').replace(/[+/=]/g, 'b')});
-// After a resume, the link's live ICE identity is the one just used. The next resume needs a new one: a restarted
-// peer's checks for the old one would be answered by this side's dead connection, which then never fails over.
-export const rotate = mine => ({...mine, ...credentials(), gen: (mine.gen ?? 1) + 1});
-export const publicTicket = (mine, cert) => ({ufrag: mine.ufrag, pwd: mine.pwd, gen: mine.gen ?? 1, fingerprint: fingerprintOf(cert), candidates: mine.candidates});
+// Each resume uses a new generation of both sides' ICE credentials, derived from their seeds, so nothing needs to
+// be agreed after a resume. A resumed link's live identity must never be used again: a restarted peer's checks
+// for it would be answered by this side's dead connection, which then never fails over. The ufrag names its
+// generation, so the answering side can follow the offering side's.
+export function credentialsAt(seed, gen) {
+  const mac = label => createHmac('sha256', seed).update(`${label}:${gen}`).digest('hex');
+  return {ufrag: `g${gen}x${mac('ufrag').slice(0, 12)}`, pwd: mac('pwd').slice(0, 32)};
+}
+const generationOf = ufrag => Number(/^g(\d{1,12})x[0-9a-f]{12}$/.exec(ufrag)?.[1] ?? NaN);
+const placeholder = () => ({ufrag: randomBytes(8).toString('hex'), pwd: randomBytes(16).toString('hex')});
+export const publicTicket = (mine, cert) => ({seed: mine.seed, fingerprint: fingerprintOf(cert), candidates: mine.candidates});
 export function validTicket(t) {
-  return t && (t.gen === undefined || (Number.isSafeInteger(t.gen) && t.gen > 0)) && token(t.ufrag, 4, 32) && token(t.pwd, 22, 64) && fingerprintOk(t.fingerprint) &&
+  return t && token(t.seed, 32, 64) && fingerprintOk(t.fingerprint) &&
     Array.isArray(t.candidates) && t.candidates.length >= 1 && t.candidates.length <= 8 && t.candidates.every(candidateLine);
 }
 
@@ -62,13 +68,38 @@ function describe(type, t) {
 // connection's checks would keep this side's dead connection to it looking alive.
 export const ownChecks = ufrag => msg => String(msg.getAttributeValue('USERNAME') ?? '').split(':')[0] === ufrag();
 
-export async function attempt({me, peer, mine, theirs, certificate, wait, signal}) {
+// Generations: the offering side (fixed by peer ID) saves each generation before it sends checks with it, and uses
+// the next one each attempt. The answering side starts with credentials no check can match and takes up the first
+// newer generation the offering side's checks name, saving it (`onGeneration`, synchronously) before it answers.
+// So a generation that might be live on either side is saved on both, and every later attempt uses a newer one.
+// `gen` is the offering side's generation for this attempt, or the newest the answering side has taken up.
+export async function attempt({me, peer, mine, theirs, gen, certificate, wait, signal, onGeneration}) {
   const offerer = me < peer;
+  let local = offerer ? credentialsAt(mine.seed, gen) : placeholder(), remote = offerer ? credentialsAt(theirs.seed, gen) : placeholder();
+  let current = offerer ? gen : undefined, settled = false, newer;
   const pc = new RTCPeerConnection({iceServers: [], iceUseDefaultStunServer: false, iceUseTcp: false,
     iceGatheringCompletion: 'blocking', icePortRange: [mine.port, Math.min(65535, mine.port + 1)], certificates: [certificate],
     iceIncomingCheckTimeout: Math.max(1, Math.ceil(wait / 1000)), maxMessageSize: 32768,
-    iceFilterStunResponse: ownChecks(() => mine.ufrag)});
-  const credentials = () => { const ice = iceOf(pc); ice.localUsername = mine.ufrag; ice.localPassword = mine.pwd; };
+    iceFilterStunResponse: msg => ownChecks(() => local.ufrag)(msg) || (!offerer && !settled && follow(msg))});
+  const credentials = () => { const ice = iceOf(pc); ice.localUsername = local.ufrag; ice.localPassword = local.pwd; };
+  // A check naming a newer generation of this side's credentials, which only the peer can derive. The first one
+  // switches this attempt to it; a later one (the offering side retried) ends the attempt so the next takes it up.
+  // The check itself is dropped; its retransmission finds the new credentials.
+  function follow(msg) {
+    const ufrag = String(msg.getAttributeValue('USERNAME') ?? '').split(':')[0], g = generationOf(ufrag);
+    if (!(g > (current ?? gen)) || g > gen + 1000 || credentialsAt(mine.seed, g).ufrag !== ufrag) return false;
+    if (current !== undefined) { newer?.(Error('Peer moved to a newer resume generation')); return false; }
+    onGeneration(g);
+    current = g;
+    local = credentialsAt(mine.seed, g);
+    remote = credentialsAt(theirs.seed, g);
+    const ice = iceOf(pc);
+    credentials();
+    ice.remoteUsername = remote.ufrag;
+    ice.remotePassword = remote.pwd;
+    for (const p of ice.protocols ?? []) if (p.localCandidate) p.localCandidate.ufrag = local.ufrag;
+    return false;
+  }
   // The whole attempt, including binding the port and setting descriptions, ends by the deadline.
   let expire, stage = 'bind';
   const expired = new Promise((_, reject) => { expire = setTimeout(() => reject(Error('Resume attempt timed out')), wait); });
@@ -83,7 +114,7 @@ export async function attempt({me, peer, mine, theirs, certificate, wait, signal
         remote: p.remoteCandidate?.toSdp?.().split(' ').slice(4, 8).join(' '), state: p.state}));
     } catch {}
     e.details = {stage, error: e.message, ice: pc.iceConnectionState, connection: pc.connectionState, role: offerer ? 'offer' : 'answer',
-      port: mine.port, mineGen: mine.gen ?? 1, theirsGen: theirs.gen ?? 1, pairs};
+      port: mine.port, gen: current ?? gen, ...(offerer ? {} : {followed: current !== undefined}), pairs};
     void pc.close().catch(() => {});
     throw e;
   } finally { clearTimeout(expire); }
@@ -97,17 +128,18 @@ export async function attempt({me, peer, mine, theirs, certificate, wait, signal
       await channel;
       credentials();
       await pc.setLocalDescription(await pc.createOffer());
-      await pc.setRemoteDescription({type: 'answer', sdp: describe('answer', theirs)});
+      await pc.setRemoteDescription({type: 'answer', sdp: describe('answer', {...theirs, ...remote})});
     } else {
-      await pc.setRemoteDescription({type: 'offer', sdp: describe('offer', theirs)});
+      await pc.setRemoteDescription({type: 'offer', sdp: describe('offer', {...theirs, ...remote})});
       credentials();
       await pc.setLocalDescription(await pc.createAnswer());
     }
-    if (!pc.localDescription.sdp.includes(`a=ice-ufrag:${mine.ufrag}`)) throw Error('Resume credentials not applied');
+    if (!pc.localDescription.sdp.includes(`a=ice-ufrag:${local.ufrag}`)) throw Error('Resume credentials not applied');
     stage = 'ice';
     pc.iceConnectionStateChange.subscribe(s => { if (s === 'connected' && stage === 'ice') stage = 'dtls'; });
     pc.connectionStateChange.subscribe(s => { if (s === 'connected') stage = 'data channel'; });
     await new Promise((resolve, reject) => {
+      newer = reject;
       if (signal?.aborted) return reject(Error('Resume cancelled'));
       signal?.addEventListener('abort', () => reject(Error('Resume cancelled')), {once: true});
       pc.connectionStateChange.subscribe(s => { if (s === 'failed' || s === 'closed') reject(Error(`Resume ${s}`)); });
@@ -115,7 +147,8 @@ export async function attempt({me, peer, mine, theirs, certificate, wait, signal
         if (c.readyState === 'open') resolve(); else c.stateChanged.subscribe(s => { if (s === 'open') resolve(); });
       });
     });
-    return {pc, dc};
+    settled = true;
+    return {pc, dc, gen: current};
   }
 }
 
