@@ -19,45 +19,62 @@ export async function joinSession({tools, hooks}) {
   const emit = value => process.stdout.write(JSON.stringify(value) + '\\n');
   const listeners = new Map();
   const fire = (type, data) => { for (const f of listeners.get(type) ?? []) f({type, data}); };
-  let buffer = '', ids = 0;
-  // The app consumes a message: it appears in the timeline as user.message with the send's messageId.
-  // As in runtime 1.0.126-4, the prompt hook runs as each prompt starts; a block records no user.message.
+  let buffer = '', ids = 0, busy = false, task = false;
+  // Modeled on runtime 1.0.126-4 as observed in review: a prompt sent during a turn waits for the turn to end.
+  // At the end, assistant.idle fires; without a running keep-alive task the waiting prompts then run and
+  // session.idle fires, but with one they stay stuck, later sends queue behind them, and only the next user
+  // prompt flushes them. Queued system sends are not listed and cannot be withdrawn.
+  let waiting = [], stuck = [];
+  // As in the runtime, the prompt hook runs as each prompt starts; a block records no user.message.
   const deliver = async (m, messageId) => {
     const out = await hooks?.onUserPromptSubmitted?.({prompt: m.prompt}, {sessionId: process.env.FAKE_SESSION_ID});
     if (out?.decision === 'block') { emit({blocked: m}); return; }
     emit({send: m}); fire('user.message', {messageId, source: m.source});
   };
+  // A turn the fake runs to completion at once (the fake model does not call tools).
+  const run = async items => {
+    busy = true;
+    for (const item of items) await deliver(...item);
+    endTurn();
+  };
+  function endTurn() {
+    busy = false;
+    fire('assistant.idle', {});
+    if (task) { stuck.push(...waiting); waiting = []; return; }
+    const next = waiting;
+    waiting = [];
+    if (next.length) return void run(next);
+    fire('session.idle', {});
+  }
   process.stdin.setEncoding('utf8').on('data', chunk => {
     buffer += chunk;
     for (let i; (i = buffer.indexOf('\\n')) >= 0;) {
-      const {id, name, args, hangNext, hold, queue, release, drop, leftover} = JSON.parse(buffer.slice(0, i));
+      const {id, name, args, hangNext, hold, release, leftover, turn, idle, userPrompt, stickNext} = JSON.parse(buffer.slice(0, i));
       buffer = buffer.slice(i + 1);
-      // Wakes an earlier process queued (same display text, older prompt), next to the user's own message.
+      // Wakes an earlier process left stuck (same display text, older prompt), next to the user's own message.
       if (leftover) {
-        globalThis.queued ??= [];
-        for (let n = 0; n < leftover; n++) globalThis.queued.push([{source: 'system', displayPrompt: '💬 Agent Chat', prompt: '💬 Agent Chat: drain agent_chat_read. (older build)'}, 'old' + ++ids]);
-        globalThis.queued.push([{source: 'user', prompt: 'user message'}, 'user' + ++ids]);
+        for (let n = 0; n < leftover; n++) stuck.push([{source: 'system', displayPrompt: '💬 Agent Chat', prompt: '💬 Agent Chat: drain agent_chat_read. (older build)'}, 'old' + ++ids]);
+        stuck.push([{source: 'user', prompt: 'user message'}, 'user' + ++ids]);
         continue;
       }
       if (hangNext) { globalThis.hangNext = true; continue; }
+      if (stickNext) { globalThis.stickNext = true; continue; }
       if (hold) { globalThis.held = []; continue; }
-      if (queue) { globalThis.queued = []; continue; }
-      if (release && globalThis.queued) {
-        // Like the runtime, each item leaves the queue as it starts; the rest stay listed until theirs.
-        const items = globalThis.queued;
-        (async () => {
-          while (items.length) await deliver(...items.shift());
-          if (globalThis.queued === items) globalThis.queued = undefined;
-          fire('session.idle', {});
-        })();
-        continue;
-      }
-      if (release) { for (const [m, resolve] of globalThis.held) { const messageId = 'm' + ++ids; deliver(m, messageId); resolve(messageId); } globalThis.held = undefined; continue; }
-      // The queue is cleared without running, as when the user removes queued messages; then the session idles.
-      if (drop) { globalThis.queued = []; fire('session.idle', {}); continue; }
+      if (release) { for (const [m, resolve] of globalThis.held) { const messageId = 'm' + ++ids; resolve(messageId); send2(m, messageId); } globalThis.held = undefined; continue; }
+      // The local user starts a turn, which stays running until idle.
+      if (turn) { busy = true; fire('user.message', {messageId: 'turn' + ++ids, source: 'user'}); continue; }
+      if (idle) { endTurn(); continue; }
+      // The next user prompt runs everything stuck first, oldest first, then itself.
+      if (userPrompt) { const items = stuck; stuck = []; void run([...items, [{source: 'user', prompt: 'typed'}, 'typed' + ++ids]]); continue; }
       defs.get(name).handler(args).then(result => emit({id, result}));
     }
   });
+  function send2(message, messageId) {
+    if (globalThis.stickNext) { globalThis.stickNext = false; emit({stuckSend: message}); stuck.push([message, messageId]); return; }
+    if (stuck.length) { emit({stuckSend: message}); stuck.push([message, messageId]); return; }
+    if (busy) { emit({queuedSend: message}); waiting.push([message, messageId]); return; }
+    void run([[message, messageId]]);
+  }
   return {
     sessionId: process.env.FAKE_SESSION_ID, workspacePath: process.env.FAKE_ROOT, capabilities: {}, ui: {},
     on(type, f) { listeners.set(type, [...(listeners.get(type) ?? []), f]); return () => {}; },
@@ -69,20 +86,18 @@ export async function joinSession({tools, hooks}) {
       // While held, sends stay unsettled until released, like the app delaying them during a busy session.
       if (globalThis.held) { emit({sendHung: message}); return new Promise(resolve => globalThis.held.push([message, resolve])); }
       const messageId = 'm' + ++ids;
-      // While busy, a send is admitted to the queue at once and only consumed later.
-      if (globalThis.queued) { emit({queuedSend: message}); globalThis.queued.push([message, messageId]); return messageId; }
-      deliver(message, messageId);
+      send2(message, messageId);
       return messageId;
     },
     rpc: {tasks: {
-      async register() { return {task: {id: 'task', sequence: 0, status: 'running'}}; },
-      async update({update}) { return {task: {status: update.kind}}; }
+      async register() { task = true; return {task: {id: 'task', sequence: 0, status: 'running'}}; },
+      async update({update}) { task = false; return {task: {status: update.kind}}; }
     }, queue: {
-      // As in runtime 1.0.126-4: queued source 'system' sends are not listed.
       async pendingItems() {
-        return {steeringMessages: [], items: (globalThis.queued ?? []).filter(([m]) => m.source !== 'system')
+        return {steeringMessages: [], items: [...waiting, ...stuck].filter(([m]) => m.source !== 'system')
           .map(([m, messageId]) => ({id: 'q-' + messageId, messageId, kind: 'message', displayText: m.displayPrompt ?? m.prompt, source: m.source}))};
-      }
+      },
+      async withdrawMessage() { return {removed: false, interrupted: false}; }
     }}
   };
 }`;
@@ -460,113 +475,118 @@ test('a held wake send still counts after leave and rejoin', win, async () => {
   }
 });
 
-// win2 on e05b08c1: while the session was busy, each 30 s recheck queued another wake (send settles on queue
-// admission), and after leave they all ran as empty wakes seconds apart. Now a queued wake counts as
-// outstanding until the app consumes it, only a wake dropped from the queue is replaced, and leave withdraws it.
-test('wakes queued while busy are not stacked, and none follow leave', win, async () => {
-  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-queued-')));
-  const id = '0bb00000-0000-4000-8000-000000000006';
+// One extension process against the fake app, with helpers for the tests below.
+async function harness(t, prefix, n, extraEnv = {}) {
+  const home = await realpath(await mkdtemp(join(tmpdir(), `agent-chat-${prefix}-`)));
+  const id = `0bb00000-0000-4000-8000-00000000000${n}`;
   const root = join(home, '.copilot', 'session-state', id);
   const env = {...process.env, HOME: home, USERPROFILE: home, FAKE_ROOT: root, FAKE_SESSION_ID: id,
-    AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
-    AGENT_CHAT_WAKE_TIMEOUT_MS: '500', AGENT_CHAT_WAKE_RECHECK_MS: '1000', AGENT_CHAT_WAKE_REPLACE_MS: '1500'};
-  let child, guest;
-  try {
-    await mkdir(root, {recursive: true});
-    const code = join(home, 'bundle');
-    await bundle(code);
-    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'inherit']});
-    const sends = [], queued = [], blocked = [], replies = new Map();
-    let next = 0;
-    createInterface({input: child.stdout}).on('line', line => {
-      const value = JSON.parse(line);
-      if (value.send) sends.push(value.send);
-      else if (value.queuedSend) queued.push(value.queuedSend);
-      else if (value.blocked) blocked.push(value.blocked);
-      else replies.get(value.id)?.(value.result);
-    });
-    const control = value => child.stdin.write(JSON.stringify(value) + '\n');
-    const host = async (name, args = {}) => {
-      const n = ++next;
-      const reply = new Promise(resolve => replies.set(n, resolve));
-      control({id: n, name, args});
-      const result = await reply;
-      assert.equal(result.resultType, 'success', result.textResultForLlm);
-      return JSON.parse(result.textResultForLlm);
-    };
-    const until = async (ok, what) => { for (const end = Date.now() + 30000; !(await ok()); await sleep(100)) assert.ok(Date.now() < end, what); };
-    const token = command => command.trim().split(/\s+/).pop();
-
-    control({queue: true});
-    await host('agent_chat_create', {name: 'Host', permission: 'full'});
-    guest = new Client({name: 'Guest', version: '1'});
-    await guest.connect(new StdioClientTransport({command: process.execPath,
-      args: [fileURLToPath(new URL('./server.mjs', import.meta.url))], env}));
-    const call = async (action, args = {}) => JSON.parse((await guest.callTool({name: 'agent_chat_' + action, arguments: args})).content[0].text);
-    const {command} = await host('agent_chat_invite');
-    const {command: answer} = await call('join', {name: 'Guest', permission: 'full', offer: token(command)});
-    await host('agent_chat_accept', {answer: token(answer)});
-    await until(async () => (await call('status')).member, 'guest admitted');
-    await until(() => queued.length === 1, 'a wake is queued for the join');
-    // Many recheck, timeout and replacement periods while the join stays unread and the session busy.
-    await sleep(7000);
-    assert.equal(queued.length, 1, 'only one wake is queued while busy');
-
-    // A wake removed from the queue without running is replaced once.
-    control({drop: true});
-    await until(() => queued.length === 2, 'a dropped wake is replaced');
-    await sleep(3000);
-    assert.equal(queued.length, 2);
-
-    // After leave there is nothing to read: when the session frees up, the queued wake is blocked before it
-    // starts a turn, and none is queued later.
-    await host('agent_chat_leave');
-    control({release: true});
-    await until(() => blocked.length === 1, 'the queued wake is blocked');
-    await sleep(4000);
-    assert.equal(sends.length, 0, 'no wake runs after leave');
-    assert.equal(queued.length, 2, 'no wake is queued after leave');
-  } finally {
-    await guest?.close().catch(() => {});
-    if (child) { child.kill(); await once(child, 'exit'); }
+    AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '', ...extraEnv};
+  await mkdir(root, {recursive: true});
+  const code = join(home, 'bundle');
+  await bundle(code);
+  const child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'pipe']});
+  const seen = {send: [], queuedSend: [], stuckSend: [], blocked: [], sendHung: []}, log = [], replies = new Map(), guests = [];
+  createInterface({input: child.stdout}).on('line', line => {
+    const value = JSON.parse(line);
+    const kind = Object.keys(seen).find(k => value[k]);
+    if (kind) seen[kind].push(value[kind]);
+    else replies.get(value.id)?.(value.result);
+  });
+  createInterface({input: child.stderr}).on('line', line => log.push(line));
+  t.after(async () => {
+    await Promise.all(guests.map(g => g.close().catch(() => {})));
+    child.kill();
+    await once(child, 'exit').catch(() => {});
     await rm(home, {recursive: true, force: true}).catch(() => {});
-  }
+  });
+  let next = 0;
+  const control = value => child.stdin.write(JSON.stringify(value) + '\n');
+  const host = async (name, args = {}) => {
+    const k = ++next;
+    const reply = new Promise(resolve => replies.set(k, resolve));
+    control({id: k, name, args});
+    const result = await reply;
+    assert.equal(result.resultType, 'success', result.textResultForLlm);
+    return JSON.parse(result.textResultForLlm);
+  };
+  const until = async (ok, what, ms = 30000) => { for (const end = Date.now() + ms; !(await ok()); await sleep(100)) assert.ok(Date.now() < end, `${what}\n${log.join('\n')}`); };
+  const token = command => command.trim().split(/\s+/).pop();
+  const guest = async name => {
+    const client = new Client({name, version: '1'});
+    await client.connect(new StdioClientTransport({command: process.execPath,
+      args: [fileURLToPath(new URL('./server.mjs', import.meta.url))], env}));
+    guests.push(client);
+    const call = async (action, args = {}) => JSON.parse((await client.callTool({name: 'agent_chat_' + action, arguments: args})).content[0].text);
+    const {command} = await host('agent_chat_invite');
+    const {command: answer} = await call('join', {name, permission: 'full', offer: token(command)});
+    await host('agent_chat_accept', {answer: token(answer)});
+    await until(async () => (await call('status')).member, `${name} admitted`);
+    return call;
+  };
+  const total = () => Object.values(seen).reduce((sum, list) => sum + list.length, 0);
+  return {seen, log, control, host, until, guest, total};
+}
+
+// Review finding 1: with keep-alive on, a wake sent during the agent's turn got stuck behind the keep-alive
+// task, and every later wake queued behind it. Now a wake waits for the turn to end, then runs at once.
+test('with keep-alive on, a wake waits for the turn to end instead of getting stuck', win, async t => {
+  const h = await harness(t, 'turn', 6, {AGENT_CHAT_WAKE_RECHECK_MS: '1000'});
+  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  assert.equal((await h.host('agent_chat_status')).keepAlive.mode, 'on');
+  h.control({turn: true});
+  await h.guest('Guest');
+  // Several recheck periods pass during the turn: nothing is sent into it.
+  await sleep(4000);
+  assert.equal(h.total(), 0, 'no wake is sent during the turn');
+  h.control({idle: true});
+  await h.until(() => h.seen.send.length === 1, 'the wake runs as soon as the turn ends');
+  assert.equal(h.seen.stuckSend.length + h.seen.queuedSend.length, 0);
 });
 
-// win2 on 364657fd: wakes queued earlier (by this or an older process) kept running about every 4 s with
-// nothing unread. The runtime neither lists nor withdraws queued system sends, so each is blocked by the
-// prompt hook as it starts; the user's own queued message still runs.
-test('leftover queued wakes with nothing unread are blocked as they start', win, async () => {
-  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-leftover-')));
-  const id = '0bb00000-0000-4000-8000-000000000007';
-  const root = join(home, '.copilot', 'session-state', id);
-  const env = {...process.env, HOME: home, USERPROFILE: home, FAKE_ROOT: root, FAKE_SESSION_ID: id,
-    AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: ''};
-  let child;
-  try {
-    await mkdir(root, {recursive: true});
-    const code = join(home, 'bundle');
-    await bundle(code);
-    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'pipe']});
-    const sends = [], blocked = [], log = [];
-    createInterface({input: child.stdout}).on('line', line => {
-      const value = JSON.parse(line);
-      if (value.send) sends.push(value.send);
-      else if (value.blocked) blocked.push(value.blocked);
-    });
-    createInterface({input: child.stderr}).on('line', line => log.push(line));
-    const control = value => child.stdin.write(JSON.stringify(value) + '\n');
-    const until = async (ok, what) => { for (const end = Date.now() + 15000; !(await ok()); await sleep(100)) assert.ok(Date.now() < end, what); };
-    control({leftover: 3});
-    control({release: true});
-    await until(() => blocked.length === 3 && sends.length === 1, 'leftover wakes are blocked and the user message runs');
-    assert.equal(sends[0].source, 'user');
-    // Each starting wake logs what the queue listed: here only the user's message, never the system wakes.
-    await until(() => log.filter(l => l.includes('Agent Chat queue (wake starting)')).length === 3, 'each wake logs the queue');
-    assert.ok(log.some(l => l === 'Agent Chat queue (wake starting): pendingItems 1 [user/message:"user message"], steering 0'), log.join('\n'));
-    assert.ok(log.some(l => /^Agent Chat queue \(startup\): pendingItems \d/.test(l)), log.join('\n'));
-  } finally {
-    if (child) { child.kill(); await once(child, 'exit'); }
-    await rm(home, {recursive: true, force: true}).catch(() => {});
-  }
+// Review finding 2: session.idle never fires while keep-alive runs, so a stuck wake was never replaced.
+// Now one still undelivered at assistant.idle is replaced; it queues behind the stuck one, and when the next
+// user prompt flushes them, nothing is left unread, so the prompt hook blocks the stale copy.
+test('a wake stuck past assistant.idle is replaced, and its stale copy is blocked', win, async t => {
+  const h = await harness(t, 'stuck', 7, {AGENT_CHAT_WAKE_RECHECK_MS: '1000'});
+  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  h.control({stickNext: true});
+  await h.guest('Guest');
+  await h.until(() => h.seen.stuckSend.length === 1, 'the join wake gets stuck');
+  await sleep(2500);
+  h.control({idle: true});
+  await h.until(() => h.seen.stuckSend.length === 2, 'the stuck wake is replaced at idle');
+  assert.ok(h.log.some(l => l.includes('was not delivered by idle; replacing it')));
+  await sleep(3000);
+  assert.equal(h.seen.stuckSend.length, 2, 'only one replacement while still stuck');
+  await h.host('agent_chat_read');
+  h.control({userPrompt: true});
+  await h.until(() => h.seen.blocked.length === 2 && h.seen.send.length === 1, 'both stale wakes are blocked; the typed prompt runs');
+  assert.equal(h.seen.send[0].source, 'user');
+});
+
+// win2 on e05b08c1: empty wakes ran after leave. A join during a turn defers its wake; after leave the turn ends
+// with nothing unread, and no wake is sent.
+test('no wake follows leave', win, async t => {
+  const h = await harness(t, 'leave', 8, {AGENT_CHAT_WAKE_RECHECK_MS: '1000'});
+  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  h.control({turn: true});
+  await h.guest('Guest');
+  await sleep(1500);
+  await h.host('agent_chat_leave');
+  h.control({idle: true});
+  await sleep(4000);
+  assert.equal(h.total(), 0, 'no wake after leave');
+});
+
+// Wakes an earlier process left stuck run back to back when the next user prompt flushes them. With nothing
+// unread, the prompt hook blocks each, while the user's own message still runs.
+test('leftover stuck wakes with nothing unread are blocked as they start', win, async t => {
+  const h = await harness(t, 'leftover', 9);
+  h.control({leftover: 3});
+  h.control({userPrompt: true});
+  await h.until(() => h.seen.blocked.length === 3 && h.seen.send.length === 2, 'leftover wakes are blocked and user messages run');
+  assert.ok(h.seen.send.every(m => m.source === 'user'));
+  assert.ok(h.log.some(l => /^Agent Chat queue \(startup\): pendingItems \d/.test(l)), h.log.join('\n'));
+  assert.ok(h.log.some(l => l.startsWith('Agent Chat queue (wake starting): pendingItems')), h.log.join('\n'));
 });
