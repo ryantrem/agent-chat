@@ -313,6 +313,11 @@ Transfers use 8 KiB chunks with a 64 KiB acknowledgement window, incremental
 SHA-256 and a final verified-receipt acknowledgement. No fixed per-file cap;
 available disk space, filesystem limits, safe integer byte counts, and host
 timeouts apply. Approval can time out; a stalled window times out after 30 seconds.
+In a group transfer, a recipient who approves early waits for the others (up to
+the 90-second approval window) before its 30-second stall timer starts. The
+verified receipt is acknowledged before saving, so a slow copy to another
+folder never makes the sender report a failure; the file stays recoverable
+until the copy finishes.
 
 Prompt attachments alone are unsupported. Desktop session events can list
 attachments but do not attest that a human attached them to this specific

@@ -1,12 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, copyFileSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, statfsSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, statfsSync, unlinkSync, writeSync } from 'node:fs';
+import { copyFile as copyFileAsync } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
 const windowSize = 64 * 1024;
-const idle = 30000;
-const offerWait = 90000;
+// Tests may shorten these: AGENT_CHAT_TEST_TRANSFER_MS="idle,offerWait".
+const [testIdle, testOffer] = process.env.AGENT_CHAT_TEST_TRANSFER_MS?.split(',').map(Number) ?? [];
+const idle = testIdle || 30000;
+const offerWait = testOffer || 90000;
 
-export function transfers({root, send, event, notify, confirmFile, filename, sessionRoot}) {
+// copy: how a verified file is copied to a custom folder (exclusive create); replaceable in tests.
+export function transfers({root, send, event, notify, confirmFile, filename, sessionRoot, copy = copyFileAsync}) {
   const inbox = join(root, 'inbox');
   const pending = new Map(), receiving = new Set();
   let receipt = 0;
@@ -33,7 +37,15 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
         /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i.test(name))
       throw Error('Unsafe filename; ask the sender to rename the file.');
   }
-  function store(f, dir, custom) {
+  // Asynchronous, so a slow copy to a custom folder never stalls the links. The file stays pending (and
+  // recoverable with save) until it is stored.
+  async function store(f, dir, custom) {
+    if (f.saving) throw Error('This file is already being saved');
+    f.saving = true;
+    try { return await storeOnce(f, dir, custom); }
+    finally { f.saving = false; }
+  }
+  async function storeOnce(f, dir, custom) {
     const name = f.meta.name;
     validateName(name);
     if (custom) {
@@ -47,8 +59,16 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
       const path = join(dir, n ? `${stem} (${n})${ext}` : name);
       if (dirname(path) !== dir) throw Error('Invalid filename');
       try {
-        if (custom) copyFileSync(f.path, path, constants.COPYFILE_EXCL);
-        else linkSync(f.path, path);
+        if (custom) {
+          try {
+            await copy(f.path, path, constants.COPYFILE_EXCL);
+            if (pending.get(f.id) !== f) throw Error('File is no longer pending');
+          } catch (e) {
+            // Remove a partial copy, or one finished after the file was discarded or the chat was left.
+            if (e.code !== 'EEXIST') try { unlinkSync(path); } catch {}
+            throw e;
+          }
+        } else linkSync(f.path, path);
       }
       catch (e) { if (e.code === 'EEXIST') continue; throw e; }
       pending.delete(f.id);
@@ -146,7 +166,9 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
       const path = join(inbox, `.${f.id}.part`);
       f.fd = openSync(path, 'wx', 0o600);
       f.path = path;
-      arm(l, idle);
+      // The sender waits up to offerWait for every recipient's approval before sending the first byte, so an
+      // early approver waits that long (plus transit) before the shorter idle timer applies.
+      arm(l, offerWait + idle);
       ack(l, f, 'ready');
     } catch {
       if (l.incoming === f) reject(l, options.signal?.aborted ? 'cancelled' : reason);
@@ -182,11 +204,10 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
     detach(l);
     f.meta = {from: l.name, fromId: l.peer, fileId: f.id, receipt: String(++receipt), name: f.name, size: f.size, sha256: m.sha256};
     pending.set(f.id, f);
-    let receiptEvent;
-    try { receiptEvent = store(f, f.destination, f.custom); }
-    catch (e) { receiptEvent = {...f.meta, saveError: e.code ?? e.message}; }
-    event(receiptEvent);
+    // Verified and safely stored in the inbox: acknowledge before saving, so a slow save cannot make the
+    // sender time out on a file that arrived intact.
     ack(l, f, 'verified');
+    store(f, f.destination, f.custom).then(event, e => event({...f.meta, saveError: e.code ?? e.message}));
   }
   function control(l, m) {
     if (m.kind === 'stream-offer') {
