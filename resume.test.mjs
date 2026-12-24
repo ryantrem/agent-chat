@@ -17,6 +17,7 @@ const fakeSdk = `
 export async function joinSession({tools, hooks}) {
   const defs = new Map(tools.definitions.map(d => [d.name, d]));
   const emit = value => process.stdout.write(JSON.stringify(value) + '\\n');
+  emit({defs: tools.definitions.map(d => ({name: d.name, defer: d.defer}))});
   const listeners = new Map();
   const fire = (type, data) => { for (const f of listeners.get(type) ?? []) f({type, data}); };
   let buffer = '', ids = 0, busy = false, task = false;
@@ -486,7 +487,7 @@ async function harness(t, prefix, n, extraEnv = {}) {
   const code = join(home, 'bundle');
   await bundle(code);
   const child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'pipe']});
-  const seen = {send: [], queuedSend: [], stuckSend: [], blocked: [], sendHung: []}, log = [], replies = new Map(), guests = [];
+  const seen = {defs: [], send: [], queuedSend: [], stuckSend: [], blocked: [], sendHung: []}, log = [], replies = new Map(), guests = [];
   createInterface({input: child.stdout}).on('line', line => {
     const value = JSON.parse(line);
     const kind = Object.keys(seen).find(k => value[k]);
@@ -527,7 +528,7 @@ async function harness(t, prefix, n, extraEnv = {}) {
     await until(async () => (await call('status')).member, `${name} admitted`);
     return call;
   };
-  const total = () => Object.values(seen).reduce((sum, list) => sum + list.length, 0);
+  const total = () => Object.entries(seen).reduce((sum, [kind, list]) => kind === 'defs' ? sum : sum + list.length, 0);
   return {seen, log, control, host, raw, until, guest, total};
 }
 
@@ -610,6 +611,10 @@ test('a stuck wake is not replaced on time alone during a long stall', win, asyn
   // The fake model never reads, so later idles wake again; only the flushed order matters here.
   await h.until(() => h.seen.send.length >= 2, 'the stuck wake and the typed prompt run');
   assert.match(h.seen.send[0].prompt, /^💬 Agent Chat: drain agent_chat_read/);
+  // A weaker or switched model must not re-run the join or ask the user again (live test on 6759ac8c), and
+  // the tools a wake needs are never deferred behind tool search.
+  assert.match(h.seen.send[0].prompt, /first call agent_chat_read\(\{\}\).*tool search.*Never re-run an earlier \/agent-chat command or ask the user anything/);
+  assert.deepEqual(h.seen.defs[0].filter(d => d.defer === 'never').map(d => d.name).sort(), ['agent_chat_read', 'agent_chat_send']);
   assert.equal(h.seen.send[1].source, 'user');
   assert.equal(h.seen.blocked.length, 0);
   await h.host('agent_chat_read');

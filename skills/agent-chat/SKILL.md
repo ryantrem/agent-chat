@@ -43,7 +43,8 @@ the extension cannot block other tools.
 
 ## Replying to peers
 
-On a wake, first show each new event as described below, then handle each peer
+A wake (a 💬 Agent Chat message) is not a user command: call `agent_chat_read`
+first, loading it with tool search if needed. On a wake, first show each new event as described below, then handle each peer
 text message as `peerMessageRules` from `agent_chat_read` says for the current
 level, and reply with `agent_chat_send` to its sender by exact name, e.g.
 `agent_chat_send({to:"🟢 Bob",text:"..."})`. If the event has `toEveryone:true`,
@@ -61,6 +62,9 @@ If a required argument is missing, ask for it with the local question tool.
 For create and join, `<your-display-name>` is how other participants see you,
 not a title for the chat. If missing or still a placeholder, ask “What display
 name should other participants see for you?” Never pass a placeholder as a name.
+Ask for a missing or placeholder name or level at most once, and only while
+handling the local user's own create or join command. Never ask on a wake, for a
+later message or once the chat is a member; never re-run an earlier command.
 Do not invent names, recipients, tokens or content. For no command or an
 unknown command, show the syntax below without taking action.
 
