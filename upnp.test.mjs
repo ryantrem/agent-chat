@@ -76,7 +76,7 @@ test('a port the router already sends to another LAN host is never overwritten',
   assert.equal(upnp.status().state, 'partially mapped');
   assert.doesNotMatch(JSON.stringify(upnp.status()), /\d+\.\d+\.\d+\.\d+/, 'status names the other host without its full address');
   mapping.release();
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(router.table.get(42801).client, '192.168.88.13', 'release never deletes the other host’s mapping');
   assert.equal(router.table.has(42830), false);
 });
@@ -129,7 +129,7 @@ test('an added mapping counts only after the router confirms it targets this hos
   assert.deepEqual(unverified.ports, []);
   assert.equal(plain.table.get(42802).client, '192.168.88.8');
   unverified.release();
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(plain.table.has(42802), false, 'an unverified mapping this host added is still removed');
 });
 
@@ -175,7 +175,7 @@ test('maps only ICE sockets on the interface where the router answered, with per
   assert.doesNotMatch(JSON.stringify(status), /\d+\.\d+\.\d+\.\d+|https?:/, 'status has no addresses or URLs');
 
   mapping.release();
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 50));
   assert.deepEqual(router.calls.filter(c => c.action?.endsWith('#DeletePortMapping"')).map(c => /<NewExternalPort>(\d+)/.exec(c.body)[1]), ['50001']);
 });
 
@@ -267,4 +267,17 @@ test('an unusable reply heard first does not hide the router that answers later'
   assert.equal(status.gateway.interface, 'Wi-Fi');
   assert.deepEqual(status.ignored.map(i => i.reason), ['self', 'no WAN service', 'control URL on another host']);
   assert.doesNotMatch(JSON.stringify(status), /\d+\.\d+\.\d+\.\d+|https?:/);
+});
+
+// Review finding 8: leases are not renewed, so after one expires another LAN host may map the same port.
+test('release leaves a port another host mapped after this host’s lease expired', async () => {
+  const router = fakeRouter();
+  const upnp = gatewayOnly(router);
+  const mapping = await upnp.mapReflexive([srflx('192.168.88.8', 42810, 42810)]);
+  assert.deepEqual(mapping.ports, [42810]);
+  router.table.set(42810, {client: '192.168.88.13', port: 42810});
+  mapping.release();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(router.table.get(42810).client, '192.168.88.13');
+  assert.ok(!actions(router).includes('DeletePortMapping'));
 });

@@ -447,9 +447,17 @@ try {
   }
   void logQueue('startup');
 
+  // A crash of the server thread (or the owner closing) ends the room; record why and tell the user once.
+  let failureReason;
+  client.onerror = e => {
+    failureReason = e?.message ?? String(e);
+    console.error('Agent Chat server error:', e?.stack ?? failureReason);
+  };
   client.onclose = () => {
     connectionError = 'Agent Chat disconnected. Check the owner if enabled and reload the extension.';
     void waiting.disconnected().catch(e => console.error('Agent Chat wait cleanup failed:', e.message));
+    if (recorded !== undefined) void session.log?.(`💬 Agent Chat stopped unexpectedly${failureReason ? ` (${failureReason})` : ''}, so this chat left its room. Reload the extension, then ask for a fresh invitation.`, {level: 'error'})
+      .catch(e => console.error('Agent Chat could not report the disconnect:', e.message));
   };
 } catch (e) {
   connectionError = 'Could not attach to the Agent Chat owner. Check the owner terminal and reload the extension.';

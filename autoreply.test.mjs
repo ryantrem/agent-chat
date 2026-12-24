@@ -32,6 +32,16 @@ test('automatic replies are capped per recipient until local user input', () => 
   assert.deepEqual(r.check('@everyone'), []);
 });
 
+// Review finding 11: direct and @everyone replies were counted apart, so Bob could get twice the limit.
+test('@everyone replies count toward each participant’s limit', () => {
+  const a = createAutoReply(5);
+  a.turnStarted('system');
+  for (let n = 0; n < 3; n++) { assert.deepEqual(a.check('@everyone'), []); a.sent('@everyone'); }
+  for (let n = 0; n < 2; n++) { assert.deepEqual(a.check('@Bob'), []); a.sent('@Bob'); }
+  assert.deepEqual(a.check('@Bob'), ['bob']);
+  assert.deepEqual(a.check('@everyone'), ['@everyone']);
+  assert.deepEqual(a.check('@Carol'), []);
+});
 test('received text says whether it was sent to everyone', {timeout: 120000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-reply-')));
   const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'};

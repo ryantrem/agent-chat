@@ -18,9 +18,14 @@ export function createAutoReply(limit = AUTO_REPLY_LIMIT) {
       if (!automatic) counts.clear();
     },
     // Returns the recipients that already reached the limit; empty means the send may proceed.
+    // An @everyone reply reaches every participant, so it counts toward each one's limit: a participant's
+    // total is its direct replies plus all @everyone replies.
     check(to) {
       if (!automatic) return [];
-      return recipientKeys(to).filter(k => (counts.get(k) ?? 0) >= limit);
+      const everyone = counts.get('@everyone') ?? 0;
+      const total = k => k === '@everyone' ? everyone + Math.max(0, ...[...counts].filter(([n]) => n !== '@everyone').map(([, c]) => c))
+        : (counts.get(k) ?? 0) + everyone;
+      return recipientKeys(to).filter(k => total(k) >= limit);
     },
     sent(to) {
       if (!automatic) return;

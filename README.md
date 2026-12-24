@@ -23,7 +23,7 @@ for this check (`AGENT_CHAT_UPNP_WAIT_MS`); a slower router or a conflict found
 only after adding is reported in status without changing the code. After adding, it asks
 again and counts the port as `mapped` only if the router confirms it targets
 this computer; otherwise the port is reported as `conflict` or `unverified`.
-Closing a link deletes only mappings this computer added.
+Closing a link deletes only mappings this computer added, and only while the router still sends the port to this computer (an expired lease may have gone to another LAN host).
 There is no lease renewal. Closing a link attempts deletion; cleanup is not
 guaranteed. Discovery or mapping failure does not prevent ordinary direct ICE.
 Use only on trusted networks where you have permission to request mappings.
@@ -88,7 +88,7 @@ the sender confirmation dialog and each recipient's save choice, a peer can
 never approve them, and room commands (create, invite, cancel, join, accept,
 wait, permission, firewall, leave) require the local user.To prevent endless agent loops, agents skip pure acknowledgments and closings, and
 the extension refuses more than 5 consecutive automatic replies to the same
-participant (or to everyone) until the local user sends a message. A reply counts as
+participant until the local user sends a message; a reply to everyone counts toward every participant's limit. A reply counts as
 automatic when the current turn came from an Agent Chat wake rather than local input.
 Both sides need this build: older builds only display messages without replying.
 
@@ -330,8 +330,12 @@ memory, not separate files. Full tokens in tool output may be logged.
 The extension starts its own MCP child, registers its tools and listens for
 `notifications/message` (`notice`, `agent-chat`, `inbox-ready` or `file-ready`). On an empty to
 nonempty inbox transition it checks once that the inbox is still nonempty,
-then calls `session.send()` with a short fixed system prompt, never raw peer
-input. The SDK timeline label is `💬 Agent Chat`; hosts may still show a
+then calls `session.send()` (always `immediate`) with a short fixed system prompt, never raw peer
+input. It sends only while the agent is idle: during a turn it waits for `assistant.idle`, because a
+wake that lands in the agent's final reply is held behind the keep-alive task, with every later
+wake queued behind it, until the next user prompt. A wake still undelivered when the agent goes idle
+is replaced; if the held copy runs later with nothing unread, a prompt hook blocks it before it
+starts a turn. The SDK timeline label is `💬 Agent Chat`; hosts may still show a
 separate wake entry. The `agent_chat_read` tool carries the display and safety
 instructions. This requests an agent turn to read,
 display and act on events, including replying to peer messages (see Trust model). Bursts coalesce, at most one request per five
@@ -689,6 +693,11 @@ UPnP discovery sockets also stay inside the range.
   Upgrade all participants for concurrent admissions. Older v3 guests can
   still use one offer at a time with an unchanged roster.
   Existing chat and files remain direct during admission.
+- A link survives a short network outage: ICE `disconnected` (after about 6 s without
+  replies) shows the member as reconnecting, and only `failed` (about 30 s) ends the link.
+- If two members lose their link while the inviter still sees both, nobody new can join:
+  the join fails within seconds and names the members that are not connected. Ask one of
+  them to leave and rejoin with a fresh invitation.
 - This prototype cannot distinguish a network partition from departures.
   Disconnected groups can independently continue the same room ID; uniqueness
   is enforced within a connected mesh, not across isolated groups. There is no

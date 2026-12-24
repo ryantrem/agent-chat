@@ -1,6 +1,6 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { LEVEL_USAGE, createChat, describeLevel } from './chat.mjs';
 import { serveOwner } from './owner-ipc.mjs';
 import { inboundUdpNotObserved, notObservedText, readNetworkProfiles, ruleBlock } from './firewall.mjs';
@@ -41,10 +41,14 @@ const chat = createChat(notifyClient, async (message, review) => {
     if (destination === 'session' && folder === undefined) return true;
     return destination === 'custom' && typeof folder === 'string' && folder.trim() ? {folder} : false;
   }
+  // Explicit, and inside the adapter's 180 s agent_chat_file limit (the SDK default would be 60 s).
   const response = await server.elicitInput({mode: 'form', message, requestedSchema: {
     type: 'object', properties: {send: {type: 'boolean', title: 'Approve this file transfer?', default: false}},
     required: ['send']
-  }});
+  }}, {timeout: 150000}).catch(e => {
+    if (e?.code === ErrorCode.RequestTimeout) throw Error('File approval timed out after 150 seconds, so nothing was sent. Run the file command again to retry.');
+    throw e;
+  });
   return response.action === 'accept' && response.content?.send === true;
 }, async () => {
   const server = requestServer.getStore();

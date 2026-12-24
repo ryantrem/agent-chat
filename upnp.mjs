@@ -293,10 +293,17 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
     report(ports.length ? (ports.length === mappings.length ? 'mapped' : 'partially mapped') : failed ? 'mapping failed' : 'not mapped', {
       searched, gateway: {interface: g.local.name, service: g.service, ...(g.model && {model: g.model})},
       externalAddressMatches: external ? srflx.some(c => c.host === external) : 'unknown', mappings, ...ignored});
-    // Only mappings this host added are deleted; another host's mapping is never touched.
+    // Only mappings this host added are deleted, and only while the router still sends the port to this host:
+    // a lease that expired may since have been given to another LAN host.
+    const targets = new Map(srflx.map((c, i) => [c.port, {client: bases[i], port: c.relatedPort}]));
     return {ports, release() {
-      for (const port of added) soap(g, 'DeletePortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort>` +
-        `<NewProtocol>UDP</NewProtocol>`).catch(() => {});
+      for (const port of added) void (async () => {
+        const now = await lookup(port);
+        const mine = targets.get(port);
+        // null: already gone; undefined: the router cannot say, so the mapping is deleted as before.
+        if (now === null || (now && (now.client !== mine.client || now.port !== mine.port))) return;
+        await soap(g, 'DeletePortMapping', `<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort><NewProtocol>UDP</NewProtocol>`);
+      })().catch(() => {});
     }};
   }
 
