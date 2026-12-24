@@ -43,9 +43,13 @@ export async function joinSession({tools, hooks}) {
       if (hold) { globalThis.held = []; continue; }
       if (queue) { globalThis.queued = []; continue; }
       if (release && globalThis.queued) {
+        // Like the runtime, each item leaves the queue as it starts; the rest stay listed until theirs.
         const items = globalThis.queued;
-        globalThis.queued = undefined;
-        (async () => { for (const [m, messageId] of items) await deliver(m, messageId); fire('session.idle', {}); })();
+        (async () => {
+          while (items.length) await deliver(...items.shift());
+          if (globalThis.queued === items) globalThis.queued = undefined;
+          fire('session.idle', {});
+        })();
         continue;
       }
       if (release) { for (const [m, resolve] of globalThis.held) { const messageId = 'm' + ++ids; deliver(m, messageId); resolve(messageId); } globalThis.held = undefined; continue; }
@@ -73,6 +77,12 @@ export async function joinSession({tools, hooks}) {
     rpc: {tasks: {
       async register() { return {task: {id: 'task', sequence: 0, status: 'running'}}; },
       async update({update}) { return {task: {status: update.kind}}; }
+    }, queue: {
+      // As in runtime 1.0.126-4: queued source 'system' sends are not listed.
+      async pendingItems() {
+        return {steeringMessages: [], items: (globalThis.queued ?? []).filter(([m]) => m.source !== 'system')
+          .map(([m, messageId]) => ({id: 'q-' + messageId, messageId, kind: 'message', displayText: m.displayPrompt ?? m.prompt, source: m.source}))};
+      }
     }}
   };
 }`;
@@ -537,19 +547,24 @@ test('leftover queued wakes with nothing unread are blocked as they start', win,
     await mkdir(root, {recursive: true});
     const code = join(home, 'bundle');
     await bundle(code);
-    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'inherit']});
-    const sends = [], blocked = [];
+    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'pipe']});
+    const sends = [], blocked = [], log = [];
     createInterface({input: child.stdout}).on('line', line => {
       const value = JSON.parse(line);
       if (value.send) sends.push(value.send);
       else if (value.blocked) blocked.push(value.blocked);
     });
+    createInterface({input: child.stderr}).on('line', line => log.push(line));
     const control = value => child.stdin.write(JSON.stringify(value) + '\n');
     const until = async (ok, what) => { for (const end = Date.now() + 15000; !(await ok()); await sleep(100)) assert.ok(Date.now() < end, what); };
     control({leftover: 3});
     control({release: true});
     await until(() => blocked.length === 3 && sends.length === 1, 'leftover wakes are blocked and the user message runs');
     assert.equal(sends[0].source, 'user');
+    // Each starting wake logs what the queue listed: here only the user's message, never the system wakes.
+    await until(() => log.filter(l => l.includes('Agent Chat queue (wake starting)')).length === 3, 'each wake logs the queue');
+    assert.ok(log.some(l => l === 'Agent Chat queue (wake starting): pendingItems 1 [user/message:"user message"], steering 0'), log.join('\n'));
+    assert.ok(log.some(l => /^Agent Chat queue \(startup\): pendingItems \d/.test(l)), log.join('\n'));
   } finally {
     if (child) { child.kill(); await once(child, 'exit'); }
     await rm(home, {recursive: true, force: true}).catch(() => {});

@@ -172,8 +172,18 @@ const WAKE_PROMPT = '💬 Agent Chat: drain agent_chat_read. Show each new event
 // prompt hook, which fires as each queued prompt starts, blocks a drain wake when nothing is unread, so
 // such wakes never start a model turn. Any other prompt, or an unknown state, is left alone.
 const WAKE_PREFIX = '💬 Agent Chat: drain agent_chat_read';
+// Diagnostic only: logs what the app's queue reports (count, then source and display text of each item), so
+// a run with unexpected wakes shows whether they were listed. Never changes the queue.
+async function logQueue(when) {
+  try {
+    const {items = [], steeringMessages = []} = await bounded(session.rpc.queue.pendingItems(), 'Queue check');
+    const list = items.map(i => `${i.source ?? 'no source'}/${i.kind}:${JSON.stringify(String(i.displayText ?? '').slice(0, 40))}`);
+    console.error(`Agent Chat queue (${when}): pendingItems ${items.length}${list.length ? ` [${list.join(', ')}]` : ''}, steering ${steeringMessages.length}`);
+  } catch (e) { console.error(`Agent Chat queue (${when}): pendingItems failed: ${e.message}`); }
+}
 async function onPromptSubmitted({prompt} = {}) {
   if (typeof prompt !== 'string' || !prompt.startsWith(WAKE_PREFIX)) return;
+  void logQueue('wake starting');
   let unread;
   try {
     await ready;
@@ -408,6 +418,7 @@ try {
     await claimLostMembership(root);
     void reportLostRoom(root).catch(e => console.error('Agent Chat could not report the lost room:', e.message));
   }
+  void logQueue('startup');
 
   client.onclose = () => {
     connectionError = 'Agent Chat disconnected. Check the owner if enabled and reload the extension.';
