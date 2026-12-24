@@ -151,7 +151,8 @@ const REPLACE_MS = Number(process.env.AGENT_CHAT_WAKE_REPLACE_MS ?? 120000);
 const STUCK_MS = 2000;
 let recheck, outstanding, busySince, deferred = false, idleSeen = false;
 // Bumped on leave. Each wake prompt names this process and generation, so a wake queued before leave is
-// blocked as it starts without depending on an inbox check that may fail.
+// blocked as it starts without depending on an inbox check that may fail. Until then it stays outstanding,
+// so a rejoin does not stack a second send behind it; blocking it releases it and wakes the new room if needed.
 let generation = 0;
 const wakeTag = () => `(wake ${process.pid}.${generation})`;
 // Message IDs consumed before their send settled, so a late settlement is not mistaken for a queued wake.
@@ -206,6 +207,10 @@ async function onPromptSubmitted({prompt} = {}) {
   const tag = /\(wake (\d+)\.(\d+)\)$/.exec(prompt);
   if (tag && Number(tag[1]) === process.pid && Number(tag[2]) < generation) {
     console.error(`Agent Chat skipped a wake from before leave (${VERSION} pid ${process.pid})`);
+    if (outstanding && outstanding.generation < generation) {
+      outstanding = undefined;
+      setImmediate(() => scheduleWake());
+    }
     return {decision: 'block', reason: 'Agent Chat: wake from a room this chat left'};
   }
   let unread;
@@ -262,7 +267,7 @@ function scheduleWake(grace = 250) {
         return;
       }
       deferred = false;
-      const pending = {since: Date.now()};
+      const pending = {since: Date.now(), generation};
       outstanding = pending;
       const sent = Promise.resolve().then(() => session.send({
         source: 'system',
@@ -340,10 +345,9 @@ const definitions = tools.map(({name, description, inputSchema}) => {
       clearTimeout(recheck);
       recheck = undefined;
       deferred = false;
-      // Wakes already sent belong to the room just left: onPromptSubmitted blocks them by generation, and a
-      // later room gets its own wake.
+      // Wakes already sent belong to the room just left: onPromptSubmitted blocks them by generation. One
+      // still queued stays outstanding until then, so a rejoin does not stack a second send.
       generation++;
-      outstanding = undefined;
       try { await waiting.set('off'); }
       catch (e) { return failure(`Left the room, but ${e.message}`); }
     }

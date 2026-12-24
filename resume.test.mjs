@@ -616,7 +616,8 @@ test('a stuck wake is not replaced on time alone during a long stall', win, asyn
 });
 
 // Astra review 1: a wake queued before leave relied on an inbox check as it started. Leave now invalidates the
-// wakes this process sent, so the old one is blocked locally and the next room gets its own wake.
+// wakes this process sent, so the old one is blocked locally; it still counts until then (no stacked second
+// send), and blocking it wakes the new room.
 test('a wake queued before leave is blocked locally; the new room gets its own', win, async t => {
   const h = await harness(t, 'regen', 'b', {AGENT_CHAT_WAKE_RECHECK_MS: '300', AGENT_CHAT_WAKE_REPLACE_MS: '600000'});
   await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
@@ -626,12 +627,16 @@ test('a wake queued before leave is blocked locally; the new room gets its own',
   await h.host('agent_chat_leave');
   await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
   await h.guest('Guest B');
-  await h.until(() => h.seen.stuckSend.length === 2, 'the new room sends its own wake');
+  await new Promise(r => setTimeout(r, 1500));
+  assert.equal(h.seen.stuckSend.length + h.seen.send.length, 1, 'no second send behind the held one');
   h.control({userPrompt: true});
-  await h.until(() => h.seen.blocked.length === 1 && h.seen.send.length >= 2, 'the old wake is blocked; the new one and the typed prompt run');
-  assert.match(h.seen.send[0].prompt, /^💬 Agent Chat: drain agent_chat_read/);
-  await h.host('agent_chat_read');
+  await h.until(() => h.seen.blocked.length === 1 && h.seen.send.some(s => s.prompt.startsWith('💬 Agent Chat: drain')), 'the old wake is blocked and the new room is woken');
   assert.equal(h.seen.blocked[0].prompt, h.seen.stuckSend[0].prompt);
+  const fresh = h.seen.send.find(s => s.prompt.startsWith('💬 Agent Chat: drain'));
+  assert.notEqual(fresh.prompt, h.seen.stuckSend[0].prompt, 'a new wake for the new room');
+  const gen = p => Number(/\(wake \d+\.(\d+)\)$/.exec(p)[1]);
+  assert.ok(gen(fresh.prompt) > gen(h.seen.stuckSend[0].prompt), 'tagged with the new generation');
+  await h.host('agent_chat_read');
   assert.ok(h.log.some(l => l.startsWith('Agent Chat skipped a wake from before leave')), h.log.join('\n'));
 });
 
