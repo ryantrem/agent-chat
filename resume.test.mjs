@@ -590,3 +590,44 @@ test('leftover stuck wakes with nothing unread are blocked as they start', win, 
   assert.ok(h.log.some(l => /^Agent Chat queue \(startup\): pendingItems \d/.test(l)), h.log.join('\n'));
   assert.ok(h.log.some(l => l.startsWith('Agent Chat queue (wake starting): pendingItems')), h.log.join('\n'));
 });
+
+// Astra review 1: an admitted wake that is never consumed was replaced every REPLACE_MS while events stayed
+// unread, and each replacement queued behind it (five sends in ten minutes). Now it is kept until consumed, and
+// when the next user prompt flushes the queue, that one wake runs without a manual read first.
+test('a stuck wake is not replaced on time alone during a long stall', win, async t => {
+  const h = await harness(t, 'stall', 'a', {AGENT_CHAT_WAKE_RECHECK_MS: '300', AGENT_CHAT_WAKE_REPLACE_MS: '1000'});
+  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  h.control({stickNext: true});
+  await h.guest('Guest');
+  await h.until(() => h.seen.stuckSend.length === 1, 'the join wake gets stuck');
+  // Six replacement periods, as in a ten-minute stall at the default.
+  await sleep(6000);
+  assert.equal(h.seen.stuckSend.length, 1, 'no replacements queue behind the stuck wake');
+  h.control({userPrompt: true});
+  // The fake model never reads, so later idles wake again; only the flushed order matters here.
+  await h.until(() => h.seen.send.length >= 2, 'the stuck wake and the typed prompt run');
+  assert.match(h.seen.send[0].prompt, /^💬 Agent Chat: drain agent_chat_read/);
+  assert.equal(h.seen.send[1].source, 'user');
+  assert.equal(h.seen.blocked.length, 0);
+  await h.host('agent_chat_read');
+});
+
+// Astra review 1: a wake queued before leave relied on an inbox check as it started. Leave now invalidates the
+// wakes this process sent, so the old one is blocked locally and the next room gets its own wake.
+test('a wake queued before leave is blocked locally; the new room gets its own', win, async t => {
+  const h = await harness(t, 'regen', 'b', {AGENT_CHAT_WAKE_RECHECK_MS: '300', AGENT_CHAT_WAKE_REPLACE_MS: '600000'});
+  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  h.control({stickNext: true});
+  await h.guest('Guest A');
+  await h.until(() => h.seen.stuckSend.length === 1, 'the first room’s wake gets stuck');
+  await h.host('agent_chat_leave');
+  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  await h.guest('Guest B');
+  await h.until(() => h.seen.stuckSend.length === 2, 'the new room sends its own wake');
+  h.control({userPrompt: true});
+  await h.until(() => h.seen.blocked.length === 1 && h.seen.send.length >= 2, 'the old wake is blocked; the new one and the typed prompt run');
+  assert.match(h.seen.send[0].prompt, /^💬 Agent Chat: drain agent_chat_read/);
+  await h.host('agent_chat_read');
+  assert.equal(h.seen.blocked[0].prompt, h.seen.stuckSend[0].prompt);
+  assert.ok(h.log.some(l => l.startsWith('Agent Chat skipped a wake from before leave')), h.log.join('\n'));
+});

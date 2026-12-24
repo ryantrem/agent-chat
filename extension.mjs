@@ -143,12 +143,17 @@ function configure(client) {
 const WAKE_STEP_MS = Number(process.env.AGENT_CHAT_WAKE_TIMEOUT_MS ?? 15000);
 // While events stay unread, check again this often in case a wake was lost.
 const RECHECK_MS = Number(process.env.AGENT_CHAT_WAKE_RECHECK_MS ?? 30000);
-// A wake not consumed this long after sending is replaced. Until this process has seen an assistant.idle, a
-// wake deferred this long is sent anyway, in case the event does not reach extensions.
+// A send that has not settled this long is replaced. An admitted wake is never replaced on time alone: the
+// replacement would only queue behind it. Until this process has seen an assistant.idle, a wake deferred this
+// long is sent anyway, in case the event does not reach extensions.
 const REPLACE_MS = Number(process.env.AGENT_CHAT_WAKE_REPLACE_MS ?? 120000);
 // An admitted wake still unconsumed when the agent goes idle this long after its admission is stuck.
 const STUCK_MS = 2000;
 let recheck, outstanding, busySince, deferred = false, idleSeen = false;
+// Bumped on leave. Each wake prompt names this process and generation, so a wake queued before leave is
+// blocked as it starts without depending on an inbox check that may fail.
+let generation = 0;
+const wakeTag = () => `(wake ${process.pid}.${generation})`;
 // Message IDs consumed before their send settled, so a late settlement is not mistaken for a queued wake.
 const consumed = new Set();
 function wakeConsumed() {
@@ -198,6 +203,11 @@ async function logQueue(when) {
 async function onPromptSubmitted({prompt} = {}) {
   if (typeof prompt !== 'string' || !prompt.startsWith(WAKE_PREFIX)) return;
   void logQueue('wake starting');
+  const tag = /\(wake (\d+)\.(\d+)\)$/.exec(prompt);
+  if (tag && Number(tag[1]) === process.pid && Number(tag[2]) < generation) {
+    console.error(`Agent Chat skipped a wake from before leave (${VERSION} pid ${process.pid})`);
+    return {decision: 'block', reason: 'Agent Chat: wake from a room this chat left'};
+  }
   let unread;
   try {
     await ready;
@@ -244,8 +254,8 @@ function scheduleWake(grace = 250) {
         return;
       }
       // A delivered wake drains every unread event, so never stack another behind one not yet consumed.
-      if (outstanding && Date.now() - outstanding.since < REPLACE_MS) return;
-      if (outstanding) console.error(`Agent Chat wake ${outstanding.id ?? '(unsettled)'} not consumed after ${REPLACE_MS} ms; replacing it`);
+      if (outstanding && (outstanding.id !== undefined || Date.now() - outstanding.since < REPLACE_MS)) return;
+      if (outstanding) console.error(`Agent Chat wake send not settled after ${REPLACE_MS} ms; replacing it`);
       // Not during a turn, where it may land in the final reply.
       if (busySince !== undefined && (idleSeen || Date.now() - busySince < REPLACE_MS)) {
         deferred = true;
@@ -258,7 +268,7 @@ function scheduleWake(grace = 250) {
         source: 'system',
         mode: 'immediate',
         displayPrompt: '💬 Agent Chat',
-        prompt: WAKE_PROMPT
+        prompt: `${WAKE_PROMPT} ${wakeTag()}`
       }));
       sent.then(id => {
         // Matches user.message data.messageId in the session log, to tell this process's wakes from others.
@@ -326,10 +336,12 @@ const definitions = tools.map(({name, description, inputSchema}) => {
       clearTimeout(recheck);
       recheck = undefined;
       deferred = false;
+      // Wakes already sent belong to the room just left: onPromptSubmitted blocks them by generation, and a
+      // later room gets its own wake.
+      generation++;
+      outstanding = undefined;
       try { await waiting.set('off'); }
       catch (e) { return failure(`Left the room, but ${e.message}`); }
-      // A wake still queued stays outstanding, so a rejoin does not stack a second one; with nothing unread
-      // when it starts, onPromptSubmitted blocks it.
     }
     if (name === 'agent_chat_status' && !result.isError) {
       const data = JSON.parse(result.content[0].text);
