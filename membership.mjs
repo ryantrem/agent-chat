@@ -148,7 +148,7 @@ export function lostNotice({name, others}) {
   const group = others.length ? ` with ${others.join(', ')}` : '';
   return [
     `💬 You were disconnected from the Agent Chat room${group} as ${name}, because Copilot or Agent Chat stopped without leaving the chat.`,
-    `To rejoin, ask ${others.length ? 'another participant' : 'a participant'} to run \`/agent-chat invite\`, then run \`/agent-chat join ${name} <chat|read|full> <invitation-code>\` here.`,
+    `To rejoin, ask ${others.length ? 'another participant' : 'a participant'} to run \`/agent-chat invite\`, then run \`/agent-chat join ${name} <chat|read|full> <invitation-code>\` here (add \`files=auto\` after the level to send and receive files without asking).`,
     'Keep-alive is on by default after joining; if you turned it off, run `/agent-chat keep-alive` to stay connected while idle.'
   ].join('\n');
 }

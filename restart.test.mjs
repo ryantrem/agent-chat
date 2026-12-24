@@ -62,7 +62,8 @@ if (process.argv[2] === 'participant') {
         const {answer} = await join({name, permission: 'full', offer});
         await a.accept({answer});
       };
-      await admit(args => b.call('join', args), 'B');
+      // B chose files=auto; the setting must survive its restart.
+      await admit(args => b.call('join', {...args, files: 'auto'}), 'B');
       await until(async () => (await b.call('status')).member, 'B joined');
       await admit(args => c.join(args), 'C');
       await until(() => c.status().member && c.status().peers.filter(p => p.member && p.direct).length === 2, 'C joined');
@@ -102,6 +103,8 @@ if (process.argv[2] === 'participant') {
       assert.deepEqual(texts(cEvents), ['sent while B was down', 'B is back']);
       for (const e of [...aEvents, ...cEvents]) assert.ok(!/left|lost|failed/i.test(`${e.status} ${e.announcement}`), JSON.stringify(e));
       assert.equal((await b2.call('status')).room, a.status().room);
+      assert.deepEqual([(await b2.call('status')).fileMode, (await b2.call('status')).permission], ['auto', 'full'], 'settings kept');
+      assert.equal(a.status().peers.find(p => p.name === 'B').fileMode, 'auto', 'A still sees B’s setting');
 
       await b2.call('leave');
       assert.equal(existsSync(join(dirs[1], STATE_FILE)), false, 'leave removes the saved room');

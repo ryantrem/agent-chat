@@ -10,7 +10,9 @@ const idle = testIdle || 30000;
 const offerWait = testOffer || 90000;
 
 // copy: how a verified file is copied to a custom folder (exclusive create); replaceable in tests.
-export function transfers({root, send, event, notify, confirmFile, filename, sessionRoot, copy = copyFileAsync}) {
+// autoAccept(size): whether an offer is accepted without asking (the local user's files=auto, within its size
+// limit). Such files are always saved to session files, never to a folder anyone else chose.
+export function transfers({root, send, event, notify, confirmFile, filename, sessionRoot, copy = copyFileAsync, autoAccept = () => false}) {
   const inbox = join(root, 'inbox');
   const pending = new Map(), receiving = new Set();
   let receipt = 0;
@@ -133,11 +135,12 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
   function waiting() {
     return [...receiving].filter(l => l.incoming.waiting);
   }
-  async function review(options) {
-    const [l] = waiting();
+  async function review(options, target) {
+    const l = target ?? waiting()[0];
     if (!l) return;
     const f = l.incoming;
     f.waiting = false;
+    const auto = !!target;
     let reason = 'storage unavailable';
     try {
       validateName(f.name);
@@ -145,7 +148,7 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
       if (l.incoming !== f) return;
       if (options.signal?.aborted) return reject(l, 'cancelled');
       reason = 'confirmation unavailable';
-      const ok = await confirmFile(`💬 Receive and save this file after verification?\n\nDefault folder: ${f.destination}\nFrom: ${l.name}\nFile: ${f.name}\nSize: ${f.size} bytes`, options);
+      const ok = auto ? true : await confirmFile(`💬 Receive and save this file after verification?\n\nDefault folder: ${f.destination}\nFrom: ${l.name}\nFile: ${f.name}\nSize: ${f.size} bytes`, options);
       if (l.incoming !== f) return;
       if (options.signal?.aborted || ok === 'cancelled') return reject(l, 'cancelled');
       if (ok === 'declined') return reject(l, 'declined');
@@ -219,6 +222,7 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
       l.incoming = {tx: m.tx, id: randomUUID(), name: m.name, size: m.size, offset: 0, hash: createHash('sha256')};
       receiving.add(l);
       arm(l, offerWait);
+      if (autoAccept(m.size)) return void review({}, l);
       l.incoming.waiting = true;
       notify('file-ready');
     } else if (m.kind === 'stream-ack' || m.kind === 'stream-reject') {

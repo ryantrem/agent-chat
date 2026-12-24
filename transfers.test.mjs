@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,14 +20,15 @@ function setup(receivers, {copy} = {}) {
   });
   sender.files = transfers({root: join(dir, 'sender'), send: (l, data) => deliver(l.remote.files, l.back, data),
     event: e => sender.events.push(e), notify() {}, confirmFile: async () => true, filename: n => typeof n === 'string', sessionRoot: async () => dir});
-  const out = receivers.map(({name, approveAfter, folder}) => {
-    const r = {name, events: []};
+  const out = receivers.map(({name, approveAfter, folder, autoLimit}) => {
+    const r = {name, events: [], confirms: 0, notified: 0};
     const session = join(dir, name);
     mkdirSync(session);
     r.files = transfers({root: join(dir, `${name}-data`), send: (l, data) => deliver(sender.files, l.back, data),
       event: e => r.events.push(e), filename: n => typeof n === 'string', sessionRoot: async () => session,
-      notify: () => setTimeout(() => void r.files.review({}), approveAfter),
-      confirmFile: async () => folder ? {folder} : true, ...(copy && {copy})});
+      notify: () => { r.notified++; setTimeout(() => void r.files.review({}), approveAfter); },
+      confirmFile: async () => { r.confirms++; return folder ? {folder} : true; }, ...(copy && {copy}),
+      ...(autoLimit !== undefined && {autoAccept: size => size <= autoLimit})});
     const toReceiver = {name, peer: name, open: true, remote: r}, toSender = {name: 'Sender', peer: 'sender', open: true};
     toReceiver.back = toSender;
     toSender.back = toReceiver;
@@ -80,4 +81,25 @@ test('a slow save to a custom folder does not hold the verified acknowledgement'
     t.cleanup();
     rmSync(folder, {recursive: true, force: true});
   }
+});
+
+// files=auto: an offer within the limit is accepted and saved to session files with no prompt and no read,
+// under a unique name next to an existing file; a larger one still waits for the local user.
+test('files=auto saves within the limit without asking; a larger offer still asks', {timeout: 30000}, async () => {
+  const t = setup([{name: 'Auto', approveAfter: 0, autoLimit: 100 * 1024}]);
+  const [r] = t.receivers;
+  try {
+    mkdirSync(join(t.dir, 'Auto', 'files'));
+    writeFileSync(join(t.dir, 'Auto', 'files', 'report.bin'), 'existing');
+    assert.equal((await t.send(Buffer.alloc(64 * 1024, 3))).verified, true);
+    for (let end = Date.now() + 5000; !r.events.some(e => e.path); await sleep(50)) assert.ok(Date.now() < end, 'saved');
+    assert.equal(r.confirms, 0, 'no confirmation');
+    assert.equal(r.notified, 0, 'no file-ready wake for approval');
+    assert.equal(r.events.find(e => e.path).path, join(t.dir, 'Auto', 'files', 'report (1).bin'));
+    assert.equal(readFileSync(join(t.dir, 'Auto', 'files', 'report.bin'), 'utf8'), 'existing', 'never overwrites');
+
+    assert.equal((await t.send(Buffer.alloc(200 * 1024, 4))).verified, true);
+    assert.equal(r.confirms, 1, 'the larger offer asked');
+    assert.equal(r.notified, 1);
+  } finally { t.cleanup(); }
 });

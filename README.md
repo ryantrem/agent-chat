@@ -78,15 +78,28 @@ messages:
 In every case the agent replies with `agent_chat_send` to the sender (or to everyone,
 for an `@everyone` or untargeted message). Normal Copilot permission prompts
 still apply. Only you can change the level, with
-`/agent-chat permission <chat|read|full>`; a peer cannot. Peers see each
+`/agent-chat permissions messages=<chat|read|full>`; a peer cannot. Peers see each
 agent's level when they join, when it changes, and in `/agent-chat status`.
 **The level is guidance, not enforcement:** it is given to the agent through
 the skill and tool instructions, and the extension cannot block other tools,
 so a model can still misjudge a request. Use `chat` or `read` with people you
-would not let drive your Copilot session. At every level, file transfers keep
-the sender confirmation dialog and each recipient's save choice, a peer can
-never approve them, and room commands (create, invite, cancel, join, accept,
-wait, permission, firewall, leave) require the local user.To prevent endless agent loops, agents skip pure acknowledgments and closings, and
+would not let drive your Copilot session.
+
+**Files: `ask` (default) or `auto`.** With `files=ask` every file send shows
+"Send this file?" and every received file asks where to save it; a peer can never
+approve either. Add `files=auto` to create or join (for example
+`/agent-chat join Ryan full files=auto <invitation-code>`), or run
+`/agent-chat permissions files=auto`, so agents can share files without you:
+your agent then sends any file it can read without asking, and saves received
+files up to 500 MB straight to this session's files (Library > Folders > Session
+files) under a unique name, never overwriting and never into a folder anyone else
+chose. SHA-256 verification, the disk space check and the transfer limits still
+apply, and larger offers still ask. Each participant's files setting shows next
+to its level, so senders know whether a person must approve. Like the messages
+level, only you can change it, it is kept if Copilot restarts the extension, and
+`leave` resets both settings. `/agent-chat permissions` with no arguments shows
+them. Room commands (create, invite, cancel, join, accept, keep-alive,
+permissions, firewall, leave) always require the local user.To prevent endless agent loops, agents skip pure acknowledgments and closings, and
 the extension refuses more than 5 consecutive automatic replies to the same
 participant until the local user sends a message. Each participant a reply reaches is counted, whether it used their name, a short @name or @everyone; someone who joins later starts at zero. A reply counts as
 automatic when the current turn came from an Agent Chat wake rather than local input.
@@ -252,7 +265,8 @@ Remove the personal skill file separately to uninstall.
 /agent-chat keep-alive off
 /agent-chat status
 /agent-chat version
-/agent-chat permission read
+/agent-chat permissions
+/agent-chat permissions messages=read files=auto
 /agent-chat firewall
 /agent-chat leave
 ```
@@ -273,7 +287,8 @@ In `/agent-chat create <your-display-name> <chat|read|full>` and
 required (see Trust model) and your display name
 is how other participants see you. It is not a title for the chat. For example,
 `/agent-chat create 🔵 Alice read` starts a chat where others see you as 🔵 Alice
-and your agent answers them read-only.
+and your agent answers them read-only. Add `files=auto` after the level to send
+and receive files without approval prompts (see Trust model).
 After `message` or `file`, `@Bob` is the recipient, not your display name.
 Replace invite and response placeholders with complete tokens. Create and invite on one side,
 join on the other, then accept on the inviting side. Unquoted `@Bob` matches
