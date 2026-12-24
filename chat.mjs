@@ -11,7 +11,7 @@ import { dropReflexive, mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
 import { PORTS_ENV, configuredPorts, randomizeStart, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
-import { attempt, clearState, iceOf, identity, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
+import { attempt, clearState, iceOf, identity, rotate, writeFailure, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
 
 const root = dataRoot();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -104,6 +104,8 @@ const alias = name => { try { return key(name.replace(/\p{RGI_Emoji}/gv, '').tri
 function decode(token) {
   check(typeof token === 'string' && token.length <= 64000, invalidToken);
   token = token.trim().replace(/\\([_.+-])/g, '$1');
+  // A whole pasted command (`/agent-chat join Name full p3s....` or `/agent-chat accept p3s....`): its last word.
+  if (/^\/agent-chat\s+(join|accept)\s/i.test(token)) token = token.split(/\s+/).at(-1);
   check(token.length <= 32000, invalidToken);
   const format = token.startsWith(prefix) ? prefix : token.startsWith(oldPrefix) ? oldPrefix : '';
   const raw = token.slice(format.length);
@@ -340,7 +342,11 @@ export function createChat(notify, confirmFile, sessionRoot) {
   }
   // Each attempt is bounded, so if both sides' checks were lost (an outage rather than a restart) both send fresh
   // ones; the answering side waits longer, so the offering side's retries land while it listens.
+  // The last failed resume, kept for status and in its own file so it outlives a lost room.
+  let lastResumeFailure;
   async function resumeLoop(rec, after) {
+    const started = Date.now();
+    let tries = 0, last;
     // Closing a connection whose peer is gone can stall; its port is retried after at most a few seconds.
     await Promise.race([after, new Promise(resolve => setTimeout(resolve, 3000))]);
     while (away.get(rec.peer) === rec && !rec.abort.signal.aborted && rec.deadline > Date.now()) {
@@ -349,14 +355,22 @@ export function createChat(notify, confirmFile, sessionRoot) {
           wait: Math.min(rec.deadline - Date.now(), me < rec.peer ? 5000 : 12000), signal: rec.abort.signal});
         if (away.get(rec.peer) === rec) return adopt(rec, pc, dc);
         return void pc.close().catch(() => {});
-      } catch {
+      } catch (e) {
         if (rec.abort.signal.aborted) return;
+        tries++;
+        last = e.details ?? {error: e.message};
+        // The extension log records the first failure and every tenth, so a failed resume leaves evidence.
+        if (tries === 1 || tries % 10 === 0) console.error(`Agent Chat resume to ${rec.name}: attempt ${tries} failed ${JSON.stringify(last)}`);
         await new Promise(resolve => setTimeout(resolve, 1000));
       }
     }
     if (away.get(rec.peer) !== rec) return;
     away.delete(rec.peer);
     persist();
+    lastResumeFailure = {at: new Date().toISOString(), peer: rec.name, attempts: tries, seconds: Math.round((Date.now() - started) / 1000),
+      restarted: !!restoring, last};
+    console.error(`Agent Chat could not resume the link to ${rec.name}: ${JSON.stringify(lastResumeFailure)}`);
+    if (stateDir) writeFailure(stateDir, lastResumeFailure);
     if (!member) return;
     event({peer: rec.peer, name: rec.name, status: 'Direct connection lost; could not reconnect'});
     if (restoring && !live().length && !away.size) {
@@ -364,7 +378,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       restoring = undefined;
       const lostName = name;
       reset();
-      event({status: 'Room lost', announcement: `💬 Agent Chat restarted and could not reconnect to ${names.join(', ')}, so this chat left the room. Ask one of them for a fresh invitation, then run \`/agent-chat join ${lostName} <invitation-code>\`.`});
+      event({status: 'Room lost', announcement: `💬 Agent Chat restarted and could not reconnect to ${names.join(', ')}, so this chat left the room. Ask one of them for a fresh invitation, then run \`/agent-chat join ${lostName} <chat|read|full> <invitation-code>\`.`});
     }
     queueMicrotask(pump);
   }
@@ -373,7 +387,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     restoring = undefined;
     const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
       permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim,
-      mine: rec.mine, theirs: rec.theirs, sent: rec.sent, got: rec.got, outbox: rec.outbox};
+      mine: rotate(rec.mine), theirs: rec.theirs, sent: rec.sent, got: rec.got, outbox: rec.outbox};
     links.add(l);
     watchState(l);
     dc.onclose = () => close(l, 'direct channel closed');
@@ -962,6 +976,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     }).concat([...away.values()].map(r => ({peer: r.peer, name: r.name, member: true, permission: r.permission ?? 'unknown', fileMode: r.fileMode ?? 'unknown',
       version: r.version ?? 'unknown', direct: false, reconnecting: true, resuming: true}))),
     ...(restoring && {resuming: 'Agent Chat restarted; reconnecting to the room'}),
+    ...(lastResumeFailure && {lastResumeFailure}),
     files: files.list(), unread: inbox.length + files.waiting(),
     upnp: upnpStatus(),
     ...portStatus(configuredPorts())

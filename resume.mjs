@@ -7,7 +7,7 @@
 // nothing relayed. DTLS pins the agreed fingerprints, so only the original members can resume.
 import { RTCCertificate, RTCDtlsTransport, RTCPeerConnection } from 'werift';
 import { randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const STATE_FILE = 'agent-chat-room-v1.json';
@@ -32,11 +32,15 @@ export function identity(pc) {
   const port = local.port;
   const candidates = ice.localCandidates.filter(c => c.port === port || (c.type === 'srflx' && c.relatedPort === port))
     .map(c => strip(c.toSdp())).filter(candidateLine).slice(0, 8);
-  return {ufrag: randomBytes(6).toString('base64url').replace(/[-_]/g, 'a'), pwd: randomBytes(18).toString('base64').replace(/[+/=]/g, 'b'), port, candidates};
+  return {...credentials(), gen: 1, port, candidates};
 }
-export const publicTicket = (mine, cert) => ({ufrag: mine.ufrag, pwd: mine.pwd, fingerprint: fingerprintOf(cert), candidates: mine.candidates});
+const credentials = () => ({ufrag: randomBytes(6).toString('base64url').replace(/[-_]/g, 'a'), pwd: randomBytes(18).toString('base64').replace(/[+/=]/g, 'b')});
+// After a resume, the link's live ICE identity is the one just used. The next resume needs a new one: a restarted
+// peer's checks for the old one would be answered by this side's dead connection, which then never fails over.
+export const rotate = mine => ({...mine, ...credentials(), gen: (mine.gen ?? 1) + 1});
+export const publicTicket = (mine, cert) => ({ufrag: mine.ufrag, pwd: mine.pwd, gen: mine.gen ?? 1, fingerprint: fingerprintOf(cert), candidates: mine.candidates});
 export function validTicket(t) {
-  return t && token(t.ufrag, 4, 32) && token(t.pwd, 22, 64) && fingerprintOk(t.fingerprint) &&
+  return t && (t.gen === undefined || (Number.isSafeInteger(t.gen) && t.gen > 0)) && token(t.ufrag, 4, 32) && token(t.pwd, 22, 64) && fingerprintOk(t.fingerprint) &&
     Array.isArray(t.candidates) && t.candidates.length >= 1 && t.candidates.length <= 8 && t.candidates.every(candidateLine);
 }
 
@@ -66,12 +70,20 @@ export async function attempt({me, peer, mine, theirs, certificate, wait, signal
     iceFilterStunResponse: ownChecks(() => mine.ufrag)});
   const credentials = () => { const ice = iceOf(pc); ice.localUsername = mine.ufrag; ice.localPassword = mine.pwd; };
   // The whole attempt, including binding the port and setting descriptions, ends by the deadline.
-  let expire;
+  let expire, stage = 'bind';
   const expired = new Promise((_, reject) => { expire = setTimeout(() => reject(Error('Resume attempt timed out')), wait); });
   expired.catch(() => {});
   try {
     return await Promise.race([expired, connect()]);
   } catch (e) {
+    // What failed, for diagnostics: the last stage reached and the candidate pairs tried (no credentials).
+    let pairs = [];
+    try {
+      pairs = (iceOf(pc)?.checkList ?? []).slice(0, 8).map(p => ({local: p.localCandidate?.toSdp?.().split(' ').slice(4, 8).join(' '),
+        remote: p.remoteCandidate?.toSdp?.().split(' ').slice(4, 8).join(' '), state: p.state}));
+    } catch {}
+    e.details = {stage, error: e.message, ice: pc.iceConnectionState, connection: pc.connectionState, role: offerer ? 'offer' : 'answer',
+      port: mine.port, mineGen: mine.gen ?? 1, theirsGen: theirs.gen ?? 1, pairs};
     void pc.close().catch(() => {});
     throw e;
   } finally { clearTimeout(expire); }
@@ -92,6 +104,9 @@ export async function attempt({me, peer, mine, theirs, certificate, wait, signal
       await pc.setLocalDescription(await pc.createAnswer());
     }
     if (!pc.localDescription.sdp.includes(`a=ice-ufrag:${mine.ufrag}`)) throw Error('Resume credentials not applied');
+    stage = 'ice';
+    pc.iceConnectionStateChange.subscribe(s => { if (s === 'connected' && stage === 'ice') stage = 'dtls'; });
+    pc.connectionStateChange.subscribe(s => { if (s === 'connected') stage = 'data channel'; });
     await new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(Error('Resume cancelled'));
       signal?.addEventListener('abort', () => reject(Error('Resume cancelled')), {once: true});
@@ -114,5 +129,10 @@ export function writeState(dir, state) {
 export function readState(dir) {
   try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')); }
   catch (e) { if (e.code === 'ENOENT') return; throw e; }
+}
+// The last failed resume, kept apart from the room so it outlives a lost room.
+export const FAILURE_FILE = 'agent-chat-resume-failure-v1.json';
+export function writeFailure(dir, record) {
+  try { writeFileSync(join(dir, FAILURE_FILE), JSON.stringify(record, null, 1), {mode: 0o600}); } catch {}
 }
 export const clearState = dir => rmSync(join(dir, STATE_FILE), {force: true});

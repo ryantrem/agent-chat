@@ -151,14 +151,58 @@ if (process.argv[2] === 'participant') {
       rmSync(dir, {recursive: true, force: true});
     }
   });
+  // Live test on 5d18a74a: a link resumed once had the agreed resume identity as its live ICE identity, so the next
+  // restart's checks matched it and the peer's dead connection kept answering them. The third restart in a row
+  // then never reconnected. Each restart must reconnect within seconds, however many follow each other.
+  test('consecutive restarts each reconnect', {timeout: 240000}, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
+    const a = createChat(() => {}, async () => true);
+    let b = participant();
+    const all = [b];
+    try {
+      await b.ready;
+      await b.call('useState', {dir});
+      await a.create({name: 'A', permission: 'full'});
+      const {offer} = await a.invite({});
+      const {answer} = await b.call('join', {name: 'B', permission: 'full', offer});
+      await a.accept({answer});
+      await until(async () => (await b.call('status')).member, 'B joined');
+      const ready = () => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]?.theirs; } catch { return false; } };
+      await until(ready, 'tickets agreed');
+      for (let round = 1; round <= 4; round++) {
+        // Let the resumed link settle and re-agree its next identities, as in normal use between restarts.
+        await sleep(2000);
+        b.child.kill('SIGKILL');
+        await sleep(500);
+        b = participant();
+        all.push(b);
+        await b.ready;
+        const restarted = Date.now();
+        assert.equal((await b.call('useState', {dir})).restored, true, `round ${round} restored`);
+        await until(async () => (await b.call('status')).peers.some(p => p.name === 'A' && p.direct && !p.reconnecting) &&
+          a.status().peers.some(p => p.name === 'B' && p.direct && !p.reconnecting), `round ${round} reconnected`, 60000);
+        console.error(`round ${round} reconnected in`, Date.now() - restarted, 'ms');
+        assert.ok(Date.now() - restarted < 25000, `round ${round} took ${Date.now() - restarted} ms`);
+        await b.call('send', {to: '@A', text: `round ${round}`});
+        await until(() => a.status().unread, `round ${round} message`);
+        assert.ok((await a.read({})).events.some(e => e.text === `round ${round}`));
+      }
+    } finally {
+      for (const p of all) p.child.kill('SIGKILL');
+      await a.leave();
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   // A member that never comes back is reported once, after the resume window, as before.
   test('a killed participant that does not return is dropped after the resume window', {timeout: 120000}, async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
+    const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-')), aDir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
     const a = createChat(() => {}, async () => true);
     const b = participant();
     try {
       await b.ready;
       await b.call('useState', {dir});
+      a.useState({dir: aDir});
       await a.create({name: 'A', permission: 'full'});
       const {offer} = await a.invite({});
       const {answer} = await b.call('join', {name: 'B', permission: 'full', offer});
@@ -171,10 +215,17 @@ if (process.argv[2] === 'participant') {
       await until(() => !a.status().peers.some(p => p.name === 'B'), 'B dropped after the window', 60000);
       const events = await drain(() => a.read({}));
       assert.equal(events.filter(e => e.name === 'B' && /could not reconnect/.test(e.status)).length, 1);
+      // The failed resume leaves evidence: in status, and in a file that outlives the room.
+      const failure = a.status().lastResumeFailure;
+      assert.equal(failure.peer, 'B');
+      assert.ok(failure.attempts > 0 && failure.last.stage && failure.last.mineGen >= 1 && Array.isArray(failure.last.pairs), JSON.stringify(failure));
+      await a.leave();
+      assert.equal(JSON.parse(readFileSync(join(aDir, 'agent-chat-resume-failure-v1.json'), 'utf8')).peer, 'B');
     } finally {
       b.child.kill('SIGKILL');
       await a.leave();
       rmSync(dir, {recursive: true, force: true});
+      rmSync(aDir, {recursive: true, force: true});
     }
   });
 }

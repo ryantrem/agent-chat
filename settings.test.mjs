@@ -94,3 +94,18 @@ test('agent_chat_permissions replaces agent_chat_permission, and files is option
     rmSync(home, {recursive: true, force: true});
   }
 });
+
+// An agent passed the whole copied line as the token. join and accept take the token from a pasted command.
+test('join and accept accept a whole pasted command as the token', {timeout: 60000}, async () => {
+  const a = createChat(() => {}, async () => true), b = createChat(() => {}, async () => true);
+  try {
+    a.create({name: 'A', permission: 'full'});
+    const {offer} = await a.invite({});
+    const {answer} = await b.join({name: 'SoakB', permission: 'full', offer: `/agent-chat join SoakB full ${offer}`});
+    await a.accept({answer: `/agent-chat accept ${answer}`});
+    await until(() => b.status().member && peer(a, 'SoakB')?.direct, 'joined from pasted commands');
+    await assert.rejects(async () => b.join({name: 'X', permission: 'full', offer: 'see /agent-chat join X full p3s.abc'}), /Truncated or invalid|already/);
+  } finally {
+    await Promise.allSettled([a.leave(), b.leave()]);
+  }
+});

@@ -220,6 +220,12 @@ resume also covers a link that drops for a few seconds. File transfers in
 progress are not resumed; send the file again. `leave` deletes the saved room.
 Across different NATs the resume relies on the NAT keeping the same mappings,
 which most do for this short gap.
+Each resume agrees fresh identities for the next one, so restarts can follow each
+other. If a resume fails, the extension log records the stage it reached, the
+candidate pairs tried and each side's identity generation, and the session state
+directory keeps the last failure in `agent-chat-resume-failure-v1.json` (no
+credentials), which `leave` does not delete; `status` shows it as
+`lastResumeFailure`.
 
 Without an owner, a stopped runtime loses the room once the others drop it (after
 2 minutes). If the chat is resumed sooner, it reconnects as above. Otherwise it
