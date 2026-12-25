@@ -125,9 +125,10 @@ Before installing, remove any manual install: the `Agent Chat` folder under
 precedence over the plugin's skill, and two copies of the extension register the
 same tools. Then ask Copilot for `/agent-chat version` to check that it loaded.
 
-**Updating.** An update is a new `version` in the catalog: the app and `/plugin`
-in the CLI compare the installed version with the marketplace's latest one
-after it is refreshed. To update from the CLI:
+**Updating.** An update is a new `version` in the catalog: Copilot's plugin
+update check compares the installed version with the marketplace's latest one
+after the marketplace is refreshed; a new commit with the same version is not
+reported as an update. To update from the CLI:
 
 ```powershell
 copilot plugin marketplace update agent-chat
@@ -152,8 +153,8 @@ participants should use the same build.
    commit the source first so it is not marked `-dirty`.
 3. Commit `package.json`, `plugins/` and `.github/plugin/`, and merge to `main`.
 
-Every push to `main` changes what `copilot plugin update` installs, so keep
-`plugins/agent-chat` built from the commit it is in. Without a version bump,
+Every push to `main` changes what `copilot plugin update` installs, so rebuild
+and commit `plugins/agent-chat` with every source or skill change. Without a version bump,
 users are not told about the change. The plugin ships without an
 `extension.json` on purpose: with one, Copilot would start the extension only
 on its first tool call, but it must start with the chat to restore a room and
