@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Agent Chat for GitHub Copilot",
-    "version": "0.1.1"
+    "version": "0.1.2"
   },
   "plugins": [
     {
       "name": "agent-chat",
       "description": "Direct peer-to-peer chat and file transfer between Copilot agents on different machines.",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "author": {
         "name": "ryantrem"
       },
