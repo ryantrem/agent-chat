@@ -1,0 +1,50 @@
+# Publishes the marketplace plugin: builds main and commits only the plugin and its catalog to the orphan `dist`
+# branch, which users add as the marketplace `ryantrem/agent-chat#dist`. Each run is a new patch version, so
+# Copilot's plugin update check reports it.
+name: Publish plugin
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-dist
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build
+        run: |
+          minor=$(node -p "require('./package.json').version.split('.').slice(0, 2).join('.')")
+          echo "VERSION=$minor.${{ github.run_number }}" >> "$GITHUB_ENV"
+          AGENT_CHAT_VERSION="$minor.${{ github.run_number }}" npm run build
+      - name: Commit to dist
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git ls-remote --exit-code --heads origin dist >/dev/null; then
+            git fetch --depth=1 origin dist
+            git worktree add publish FETCH_HEAD
+            git -C publish checkout -B dist
+          else
+            git worktree add --orphan -b dist publish
+          fi
+          git -C publish rm -rq --ignore-unmatch .
+          mkdir -p publish/.github/plugin
+          cp .github/plugin/marketplace.json publish/.github/plugin/
+          cp -r plugins publish/
+          git -C publish add -A -f .
+          git -C publish commit -q -m "Agent Chat $VERSION from ${GITHUB_SHA::8}"
+          git -C publish push origin dist

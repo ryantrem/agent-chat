@@ -10,10 +10,7 @@ process.chdir(fileURLToPath(new URL('.', import.meta.url)));
 const host = '@microsoft/copilot-sdk/extension';
 // Named after the commit it was built from; "-dirty" when the working tree differs from that commit.
 const git = (...args) => execFileSync('git', args, {encoding: 'utf8'}).trim();
-// The plugin directory and marketplace catalog are this build's own committed output, so they don't count: the
-// build is named after the last commit outside them, and committing its output doesn't make it out of date.
-const generated = ['.', ':!plugins', ':!.github/plugin'];
-const commit = git('rev-list', '-1', 'HEAD', '--', ...generated).slice(0, 8) + (git('status', '--porcelain', '--', ...generated) ? '-dirty' : '');
+const commit = git('rev-parse', '--short=8', 'HEAD') + (git('status', '--porcelain') ? '-dirty' : '');
 const {outputFiles, metafile} = await build({
   entryPoints: ['extension.mjs', 'server.mjs'],
   outdir: 'dist',
@@ -60,7 +57,10 @@ for (const dir of [...packages].sort()) {
 const entries = Object.fromEntries(outputFiles.map(f => [basename(f.path), f.contents]));
 for (const file of ['README.md', 'skills/agent-chat/SKILL.md']) entries[file] = await readFile(file);
 entries['THIRD_PARTY_NOTICES.txt'] = Buffer.from(notices.join('\n\n'));
-const {name, displayName, version, type, engines} = JSON.parse(await readFile('package.json', 'utf8'));
+const pkg = JSON.parse(await readFile('package.json', 'utf8')), {name, displayName, type, engines} = pkg;
+// The release workflow sets the published version (major.minor from package.json, patch from its run number).
+const version = process.env.AGENT_CHAT_VERSION || pkg.version;
+if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error(`Invalid version ${version}`);
 entries['package.json'] = Buffer.from(JSON.stringify({name, displayName, version, commit, private: true, type, engines}, null, 2));
 // Text entries use LF so Windows (CRLF checkouts) and macOS builds produce the same bytes.
 for (const file of ['README.md', 'skills/agent-chat/SKILL.md', 'THIRD_PARTY_NOTICES.txt'])
@@ -73,8 +73,9 @@ const zipPath = `dist/agent-chat-${commit}.zip`;
 await writeFile(zipPath, zip);
 console.log(`${zipPath}: ${zip.length} bytes, ${packages.size} bundled packages`);
 
-// The same build as a marketplace plugin, committed so this repository is its own marketplace (Agent Plugins 1.0:
-// skills/ plus the Copilot extension under com.github.copilot/extensions/). No extension.json: that would make
+// The same build as a marketplace plugin (Agent Plugins 1.0: skills/ plus the Copilot extension under
+// com.github.copilot/extensions/) and its catalog. Both are gitignored here; the release workflow publishes them on
+// the orphan dist branch, which is the marketplace. No extension.json: that would make
 // the runtime start the extension only on a tool call, but it must start with the chat to restore its room and wake.
 const description = 'Direct peer-to-peer chat and file transfer between Copilot agents on different machines.';
 const pluginDir = 'plugins/agent-chat', extDir = `${pluginDir}/com.github.copilot/extensions/agent-chat`;

@@ -107,36 +107,38 @@ Both sides need this build: older builds only display messages without replying.
 
 ## Install from the marketplace (recommended)
 
-This repository is its own plugin marketplace (`.github/plugin/marketplace.json`)
-with one plugin, `agent-chat`, which contains the extension and the `/agent-chat`
-skill. It follows `main`.
+This repository's `dist` branch is a plugin marketplace with one plugin,
+`agent-chat`, which contains the built extension and the `/agent-chat` skill.
+A workflow publishes it from every push to `main`.
 
 - **GitHub Copilot desktop:** Customize > Manage marketplaces, add the source
-  `ryantrem/agent-chat`, then install **agent-chat** from it. Start a new chat.
+  `ryantrem/agent-chat#dist`, then install **agent-chat** from it. Start a new chat.
 - **Copilot CLI:**
 
   ```powershell
-  copilot plugin marketplace add ryantrem/agent-chat
+  copilot plugin marketplace add ryantrem/agent-chat#dist
   copilot plugin install agent-chat@agent-chat
   ```
+
+If you added the marketplace as `ryantrem/agent-chat` (without `#dist`) before,
+remove it and the plugin, then add it again as above: `main` no longer contains
+the plugin.
 
 Before installing, remove any manual install: the `Agent Chat` folder under
 `~/.copilot/extensions` and `~/.copilot/skills/agent-chat`. A personal skill takes
 precedence over the plugin's skill, and two copies of the extension register the
 same tools. Then ask Copilot for `/agent-chat version` to check that it loaded.
 
-**Updating.** An update is a new `version` in the catalog: Copilot's plugin
-update check compares the installed version with the marketplace's latest one
-after the marketplace is refreshed; a new commit with the same version is not
-reported as an update. To update from the CLI:
+**Updating.** Every publish is a new version, and Copilot's plugin update check
+compares the installed version with the marketplace's latest one after the
+marketplace is refreshed. To update from the CLI:
 
 ```powershell
 copilot plugin marketplace update agent-chat
 copilot plugin update agent-chat@agent-chat
 ```
 
-`copilot plugin update` installs the latest files on `main` even if the
-version is unchanged. Marketplaces you add yourself don't update automatically
+Marketplaces you add yourself don't update automatically
 unless you set `"autoUpdate": true` on the `agent-chat` entry under
 `extraKnownMarketplaces` in `~/.copilot/settings.json`; the CLI honors that for
 its own sessions only, not for the desktop app. Reload extensions or start a new
@@ -145,20 +147,17 @@ participants should use the same build.
 
 ### Releasing a marketplace update (maintainers)
 
-1. Bump `version` in `package.json` and commit it with any other source
-   changes.
-2. Run `npm run build`. Besides the ZIP, it rewrites `plugins/agent-chat/`
-   (the extension bundle under `com.github.copilot/extensions/agent-chat/` and
-   the skill) and `.github/plugin/marketplace.json`, both with that version. The
-   bundle embeds the last commit outside that output, which `/agent-chat version`
-   reports (`-dirty` if anything else is uncommitted).
-3. Commit `plugins/` and `.github/plugin/`, and merge to `main`. Running
-   `npm run build` again must leave `git status` clean; if it doesn't, the
-   committed plugin is out of date.
+Merge to `main`. That's all: the **Publish plugin** workflow
+(`.github/workflows/publish.yml`) runs `npm ci` and `npm run build` and commits
+only `plugins/agent-chat/` and `.github/plugin/marketplace.json` to the orphan
+`dist` branch. The version is `<major>.<minor>.<run number>`: major and minor
+from `package.json`, the patch from the workflow's run number, so every publish
+is an update. Change major or minor in `package.json` only for a new release
+line; never lower them. The bundle embeds the `main` commit, which
+`/agent-chat version` reports. Locally, `npm run build` writes the same plugin
+and catalog (gitignored, with the `package.json` version) for testing.
 
-Every push to `main` changes what `copilot plugin update` installs, so rebuild
-and commit `plugins/agent-chat` with every source, skill or README change.
-Without a version bump, users are not told about the change. The plugin ships without an
+The plugin ships without an
 `extension.json` on purpose: with one, Copilot would start the extension only
 on its first tool call, but it must start with the chat to restore a room and
 wake the agent.
