@@ -1,8 +1,8 @@
 {
   "name": "agent-chat-poc",
   "displayName": "Agent Chat",
-  "version": "0.2.3",
-  "commit": "272c0098",
+  "version": "0.2.6",
+  "commit": "91621466",
   "private": true,
   "type": "module",
   "engines": {
