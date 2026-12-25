@@ -1,0 +1,11 @@
+{
+  "name": "agent-chat-poc",
+  "displayName": "Agent Chat",
+  "version": "0.2.1",
+  "commit": "aa3145e6",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  }
+}
