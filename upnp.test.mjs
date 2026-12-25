@@ -204,13 +204,14 @@ test('a missing gateway is reported and retried after a short negative cache', a
 
 test('search resends, and only the caller stop ends it, so an earlier unusable reply does not', async () => {
   const responder = dgram.createSocket('udp4');
-  let received = 0;
+  let received = 0, closed = false;
   responder.on('message', (m, from) => {
     assert.match(m.toString(), /^M-SEARCH \* HTTP\/1\.1\r\n[\s\S]*ST: urn:schemas-upnp-org:device:InternetGatewayDevice:/);
-    // Drop the first round to prove the retry, then answer as the hotspot before the router.
-    if (++received <= 2) return;
+    // Drop the first round to prove the retry, then answer once as the hotspot before the router. Later resends get no
+    // answer, so nothing is sent after the test closes the socket.
+    if (++received !== 3) return;
     responder.send('HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:2869/hotspot.xml\r\n\r\n', from.port, from.address);
-    setTimeout(() => responder.send('HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:5000/desc.xml\r\n\r\n', from.port, from.address), 100);
+    setTimeout(() => closed || responder.send('HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:5000/desc.xml\r\n\r\n', from.port, from.address), 100);
   });
   await new Promise(resolve => responder.bind(0, '127.0.0.1', resolve));
   try {
@@ -223,7 +224,7 @@ test('search resends, and only the caller stop ends it, so an earlier unusable r
     assert.deepEqual(found.map(r => r.location), heard);
     assert.ok(Date.now() - started < 2000, 'stop ends the search early');
     assert.deepEqual(await search([], {timeout: 100}), []);
-  } finally { responder.close(); }
+  } finally { closed = true; responder.close(); }
 });
 
 test('with a port range, discovery sockets bind inside it under the gather lock', async () => {

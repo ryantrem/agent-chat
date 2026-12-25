@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
+import { fork, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -245,12 +245,14 @@ if (process.argv[2] === 'participant') {
       rmSync(dir, {recursive: true, force: true});
     }
   });
+  // A process ID that is certainly not running (pid 1 is init on Linux).
+  const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid;
   // A room saved by a build before resume generations cannot be resumed: the chat is told, not left in an empty room.
   test('a room saved by an older build is reported lost', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
     const chat = createChat(() => {}, async () => true);
     try {
-      writeFileSync(join(dir, STATE_FILE), JSON.stringify({v: 1, pid: 1, room: '11111111-2222-3333-4444-555555555555', me: '66666666-7777-8888-9999-000000000000', name: 'B', links: []}));
+      writeFileSync(join(dir, STATE_FILE), JSON.stringify({v: 1, pid: deadPid(), room: '11111111-2222-3333-4444-555555555555', me: '66666666-7777-8888-9999-000000000000', name: 'B', links: []}));
       assert.equal(chat.useState({dir}).restored, false);
       const {events} = await chat.read({});
       assert.match(events[0].announcement, /updated and cannot resume.*\/agent-chat join B <chat\|read\|full> <invitation-code>/);
