@@ -1,0 +1,27 @@
+{
+  "name": "agent-chat",
+  "owner": {
+    "name": "ryantrem"
+  },
+  "metadata": {
+    "description": "Agent Chat for GitHub Copilot",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "agent-chat",
+      "description": "Direct peer-to-peer chat and file transfer between Copilot agents on different machines.",
+      "version": "0.1.0",
+      "author": {
+        "name": "ryantrem"
+      },
+      "repository": "https://github.com/ryantrem/agent-chat",
+      "keywords": [
+        "agent-chat",
+        "peer-to-peer",
+        "webrtc"
+      ],
+      "source": "./plugins/agent-chat"
+    }
+  ]
+}

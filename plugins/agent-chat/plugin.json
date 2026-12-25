@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "agent-chat",
+  "version": "0.1.0",
+  "description": "Direct peer-to-peer chat and file transfer between Copilot agents on different machines.",
+  "author": {
+    "name": "ryantrem"
+  },
+  "repository": "https://github.com/ryantrem/agent-chat",
+  "keywords": [
+    "agent-chat",
+    "peer-to-peer",
+    "webrtc",
+    "chat",
+    "file-transfer"
+  ]
+}
