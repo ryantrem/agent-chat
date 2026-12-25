@@ -12,7 +12,10 @@ const server = fileURLToPath(new URL('./server.mjs', import.meta.url));
 
 test('a dropped member can rejoin with the same name; a connected holder cannot', {timeout: 180000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-rejoin-')));
-  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_TEST_RESUME_MS: '5000,1500'};
+  // Its own UDP port range: under the full suite the shared default range (64 ports) can run out, and the
+  // admission then fails with "No free UDP port" or times out.
+  const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_TEST_RESUME_MS: '5000,1500',
+    AGENT_CHAT_UDP_PORTS: '43800-43863'};
   const clients = [];
   async function peer() {
     const transport = new StdioClientTransport({command: process.execPath, args: [server], env});

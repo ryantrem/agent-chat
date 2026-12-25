@@ -25,12 +25,16 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # A failing test stops the run before anything is published.
+      - run: npm test
       - name: Build
         run: |
           minor=$(node -p "require('./package.json').version.split('.').slice(0, 2).join('.')")
           echo "VERSION=$minor.${{ github.run_number }}" >> "$GITHUB_ENV"
           AGENT_CHAT_VERSION="$minor.${{ github.run_number }}" npm run build
       - name: Commit to dist
+        # Runs started on another branch (workflow_dispatch) only build and test.
+        if: github.ref == 'refs/heads/main'
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
