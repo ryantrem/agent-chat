@@ -32,7 +32,25 @@ export function identity(pc) {
   const port = local.port;
   const candidates = ice.localCandidates.filter(c => c.port === port || (c.type === 'srflx' && c.relatedPort === port))
     .map(c => strip(c.toSdp())).filter(candidateLine).slice(0, 8);
+  // Test only: a ticket whose addresses are unreachable, as a STUN-derived address is behind an endpoint-dependent NAT.
+  if (process.env.AGENT_CHAT_TEST_UNREACHABLE_TICKET === '1') return {seed: randomBytes(24).toString('hex'), port, candidates: ['unreachable 1 udp 1 192.0.2.1 9 typ host']};
   return {seed: randomBytes(24).toString('hex'), port, candidates};
+}
+// The peer's address as this side sees it on the live link. Behind an endpoint-dependent NAT (e.g. Azure's) the
+// peer's own candidates don't include it: its STUN-derived address is the mapping toward the STUN server, and the
+// live link used a peer-reflexive one toward this side. A resume from the same ports reuses that NAT mapping, so
+// it is also tried.
+export function observed(pc) {
+  try {
+    const c = iceOf(pc)?.nominated?.remoteCandidate;
+    if (c && typeof c.host === 'string' && /^[0-9A-Fa-f.:]+$/.test(c.host) && Number.isInteger(c.port) && c.port > 0 && c.port < 65536) return {host: c.host, port: c.port};
+  } catch {}
+}
+export const validSeen = s => s === undefined || (s && typeof s.host === 'string' && s.host.length < 64 && /^[0-9A-Fa-f.:]+$/.test(s.host) &&
+  Number.isInteger(s.port) && s.port > 0 && s.port < 65536);
+function withSeen(candidates, seen) {
+  if (!seen || candidates.some(c => { const f = c.split(' '); return f[4] === seen.host && Number(f[5]) === seen.port; })) return candidates;
+  return [...candidates, `seen 1 udp 1 ${seen.host} ${seen.port} typ host`];
 }
 // Each resume uses a new generation of both sides' ICE credentials, derived from their seeds, so nothing needs to
 // be agreed after a resume. A resumed link's live identity must never be used again: a restarted peer's checks
@@ -73,7 +91,7 @@ export const ownChecks = ufrag => msg => String(msg.getAttributeValue('USERNAME'
 // newer generation the offering side's checks name, saving it (`onGeneration`, synchronously) before it answers.
 // So a generation that might be live on either side is saved on both, and every later attempt uses a newer one.
 // `gen` is the offering side's generation for this attempt, or the newest the answering side has taken up.
-export async function attempt({me, peer, mine, theirs, gen, certificate, wait, signal, onGeneration}) {
+export async function attempt({me, peer, mine, theirs, seen, gen, certificate, wait, signal, onGeneration}) {
   const offerer = me < peer;
   let local = offerer ? credentialsAt(mine.seed, gen) : placeholder(), remote = offerer ? credentialsAt(theirs.seed, gen) : placeholder();
   let current = offerer ? gen : undefined, settled = false, newer;
@@ -128,9 +146,9 @@ export async function attempt({me, peer, mine, theirs, gen, certificate, wait, s
       await channel;
       credentials();
       await pc.setLocalDescription(await pc.createOffer());
-      await pc.setRemoteDescription({type: 'answer', sdp: describe('answer', {...theirs, ...remote})});
+      await pc.setRemoteDescription({type: 'answer', sdp: describe('answer', {...theirs, ...remote, candidates: withSeen(theirs.candidates, seen)})});
     } else {
-      await pc.setRemoteDescription({type: 'offer', sdp: describe('offer', {...theirs, ...remote})});
+      await pc.setRemoteDescription({type: 'offer', sdp: describe('offer', {...theirs, ...remote, candidates: withSeen(theirs.candidates, seen)})});
       credentials();
       await pc.setLocalDescription(await pc.createAnswer());
     }

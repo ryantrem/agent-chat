@@ -11,7 +11,7 @@ import { dropReflexive, mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
 import { PORTS_ENV, configuredPorts, randomizeStart, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
-import { attempt, clearState, iceOf, identity, writeFailure, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
+import { attempt, clearState, iceOf, identity, observed, validSeen, writeFailure, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
 
 const root = dataRoot();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -297,7 +297,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
   // Everything needed to resume this room after the process is killed: identity, roster, each link's agreed
   // resume identities, sequence numbers with unacknowledged messages, and the unread inbox.
   const linkState = l => ({peer: l.peer, name: l.name, permission: l.permission, fileMode: l.fileMode, version: l.version, streaming: l.streaming,
-    reclaim: l.reclaim, mine: l.mine, theirs: l.theirs, gen: l.gen ?? 0, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? []});
+    reclaim: l.reclaim, mine: l.mine, theirs: l.theirs, seen: observed(l.pc) ?? l.seen, gen: l.gen ?? 0, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? []});
   function saveNow() {
     clearTimeout(saveTimer);
     saveTimer = undefined;
@@ -325,6 +325,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     /^(Direct connection (failed|closed|disconnected)|direct channel (closed|error))/.test(reason ?? '');
   // A member's link dropped: keep them in the room and reconnect from the identities agreed for this link.
   function suspend(l) {
+    l.seen = observed(l.pc) ?? l.seen;
     links.delete(l);
     files.disconnect(l);
     clearTimeout(l.timer);
@@ -353,7 +354,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       // The offering side saves each generation before its checks can use it (see attempt in resume.mjs).
       if (me < rec.peer) { rec.gen = (rec.gen ?? 0) + 1; saveNow(); }
       try {
-        const {pc, dc} = await attempt({me, peer: rec.peer, mine: rec.mine, theirs: rec.theirs, gen: rec.gen ?? 0, certificate,
+        const {pc, dc} = await attempt({me, peer: rec.peer, mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen ?? 0, certificate,
           wait: Math.min(rec.deadline - Date.now(), me < rec.peer ? 5000 : 12000), signal: rec.abort.signal,
           onGeneration: g => { rec.gen = g; saveNow(); }});
         if (away.get(rec.peer) === rec) return adopt(rec, pc, dc);
@@ -391,7 +392,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     restoring = undefined;
     const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
       permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim,
-      mine: rec.mine, theirs: rec.theirs, gen: rec.gen, sent: rec.sent, got: rec.got, outbox: rec.outbox};
+      mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, outbox: rec.outbox};
     links.add(l);
     watchState(l);
     dc.onclose = () => close(l, 'direct channel closed');
@@ -1187,7 +1188,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       inbox.push(...saved.inbox.slice(-100));
       dropped = Number.isSafeInteger(saved.dropped) ? saved.dropped : 0;
       const records = saved.links.filter(r => id(r.peer) && r.peer !== me && typeof r.name === 'string' && validTicket(r.theirs) &&
-        Number.isInteger(r.mine?.port) && typeof r.mine.seed === 'string' && (r.gen === undefined || Number.isSafeInteger(r.gen)));
+        Number.isInteger(r.mine?.port) && typeof r.mine.seed === 'string' && (r.gen === undefined || Number.isSafeInteger(r.gen)) && validSeen(r.seen));
       if (records.length) restoring = records.map(r => r.name);
       for (const r of records) {
         const rec = {...r, outbox: Array.isArray(r.outbox) ? r.outbox.slice(-OUTBOX) : [], deadline: Date.now() + resumeWindow, abort: new AbortController()};

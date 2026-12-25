@@ -262,6 +262,46 @@ if (process.argv[2] === 'participant') {
     } finally { rmSync(dir, {recursive: true, force: true}); }
   });
 
+  // Live failure on 0.2.3: behind an endpoint-dependent NAT (Azure) a member's own candidates hold no address its
+  // peer can reach; the live link used a peer-reflexive one. Here both tickets list only an unreachable address, so
+  // a resume can only succeed through the address each side observed on the live link.
+  test('a restart resumes through the observed address when the ticket addresses are unreachable', {timeout: 120000}, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));
+    process.env.AGENT_CHAT_TEST_UNREACHABLE_TICKET = '1';
+    const a = createChat(() => {}, async () => true);
+    let b = participant(), b2;
+    try {
+      await b.ready;
+      await b.call('useState', {dir});
+      await a.create({name: 'A', permission: 'full'});
+      const {offer} = await a.invite({});
+      const {answer} = await b.call('join', {name: 'B', permission: 'full', offer});
+      await a.accept({answer});
+      await until(async () => (await b.call('status')).member, 'B joined');
+      const saved = () => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]; } catch {} };
+      await until(() => saved()?.theirs && saved()?.seen, 'tickets agreed and the peer address saved');
+      assert.deepEqual(saved().theirs.candidates, ['unreachable 1 udp 1 192.0.2.1 9 typ host']);
+      b.child.kill('SIGKILL');
+      await sleep(500);
+      b2 = participant();
+      await b2.ready;
+      const restarted = Date.now();
+      assert.equal((await b2.call('useState', {dir})).restored, true);
+      await until(async () => (await b2.call('status')).peers.some(p => p.name === 'A' && p.direct && !p.reconnecting) &&
+        a.status().peers.some(p => p.name === 'B' && p.direct && !p.reconnecting), 'reconnected through the observed address', 60000);
+      console.error('reconnected through the observed address in', Date.now() - restarted, 'ms');
+      await b2.call('send', {to: '@A', text: 'via seen'});
+      await until(() => a.status().unread, 'message after the restart');
+      assert.ok((await a.read({})).events.some(e => e.text === 'via seen'));
+    } finally {
+      delete process.env.AGENT_CHAT_TEST_UNREACHABLE_TICKET;
+      b.child.kill('SIGKILL');
+      b2?.child.kill('SIGKILL');
+      await a.leave();
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   // A member that never comes back is reported once, after the resume window, as before.
   test('a killed participant that does not return is dropped after the resume window', {timeout: 120000}, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-')), aDir = mkdtempSync(join(tmpdir(), 'agent-chat-restart-'));

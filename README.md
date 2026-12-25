@@ -276,6 +276,10 @@ within 2 minutes is dropped with "Direct connection lost; could not reconnect".
 If none come back, the restarted chat leaves the room and says so. The same
 resume also covers a link that drops for a few seconds. File transfers in
 progress are not resumed; send the file again. `leave` deletes the saved room.
+Each side also remembers the address it saw the other use on the live link and
+tries it on resume. This matters behind NATs that map each destination
+separately, such as Azure's, where a member's own STUN-derived address is not
+reachable by its peers.
 Across different NATs the resume relies on the NAT keeping the same mappings,
 which most do for this short gap.
 Each resume uses a new generation of both members' connection identities,
