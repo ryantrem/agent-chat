@@ -145,17 +145,20 @@ participants should use the same build.
 
 ### Releasing a marketplace update (maintainers)
 
-1. Bump `version` in `package.json`.
+1. Bump `version` in `package.json` and commit it with any other source
+   changes.
 2. Run `npm run build`. Besides the ZIP, it rewrites `plugins/agent-chat/`
    (the extension bundle under `com.github.copilot/extensions/agent-chat/` and
    the skill) and `.github/plugin/marketplace.json`, both with that version. The
-   bundle embeds the current commit, which `/agent-chat version` reports;
-   commit the source first so it is not marked `-dirty`.
-3. Commit `package.json`, `plugins/` and `.github/plugin/`, and merge to `main`.
+   bundle embeds the last commit outside that output, which `/agent-chat version`
+   reports (`-dirty` if anything else is uncommitted).
+3. Commit `plugins/` and `.github/plugin/`, and merge to `main`. Running
+   `npm run build` again must leave `git status` clean; if it doesn't, the
+   committed plugin is out of date.
 
 Every push to `main` changes what `copilot plugin update` installs, so rebuild
-and commit `plugins/agent-chat` with every source or skill change. Without a version bump,
-users are not told about the change. The plugin ships without an
+and commit `plugins/agent-chat` with every source, skill or README change.
+Without a version bump, users are not told about the change. The plugin ships without an
 `extension.json` on purpose: with one, Copilot would start the extension only
 on its first tool call, but it must start with the chat to restore a room and
 wake the agent.

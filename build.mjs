@@ -10,8 +10,10 @@ process.chdir(fileURLToPath(new URL('.', import.meta.url)));
 const host = '@microsoft/copilot-sdk/extension';
 // Named after the commit it was built from; "-dirty" when the working tree differs from that commit.
 const git = (...args) => execFileSync('git', args, {encoding: 'utf8'}).trim();
-// The plugin directory and marketplace catalog are this build's own committed output, so they don't count.
-const commit = git('rev-parse', '--short=8', 'HEAD') + (git('status', '--porcelain', '--', '.', ':!plugins', ':!.github/plugin') ? '-dirty' : '');
+// The plugin directory and marketplace catalog are this build's own committed output, so they don't count: the
+// build is named after the last commit outside them, and committing its output doesn't make it out of date.
+const generated = ['.', ':!plugins', ':!.github/plugin'];
+const commit = git('rev-list', '-1', 'HEAD', '--', ...generated).slice(0, 8) + (git('status', '--porcelain', '--', ...generated) ? '-dirty' : '');
 const {outputFiles, metafile} = await build({
   entryPoints: ['extension.mjs', 'server.mjs'],
   outdir: 'dist',
