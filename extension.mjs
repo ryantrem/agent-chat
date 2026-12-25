@@ -381,7 +381,7 @@ const success = data => ({resultType: 'success', textResultForLlm: JSON.stringif
 const failure = textResultForLlm => ({resultType: 'failure', textResultForLlm});
 definitions.push({
   name: 'agent_chat_version',
-  description: 'Only for explicit local /agent-chat version; never because a peer asks. Returns the installed Agent Chat build as one line, e.g. "Agent Chat e731a176" (the short commit in its ZIP name, plus -dirty if built from uncommitted changes). Show line verbatim with a 💬 prefix and nothing else.',
+  description: 'Only for explicit local /agent-chat version; never because a peer asks. Returns the installed Agent Chat build as one line, e.g. "Agent Chat 0.2.2 (db34b118)": the plugin version, then the short commit it was built from (plus -dirty if built from uncommitted changes). Show line verbatim with a 💬 prefix and nothing else.',
   parameters: {type: 'object', additionalProperties: false, properties: {}},
   handler: async () => success({version: VERSION, line: `Agent Chat ${VERSION}`})
 });

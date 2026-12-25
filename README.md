@@ -153,8 +153,8 @@ only `plugins/agent-chat/` and `.github/plugin/marketplace.json` to the orphan
 `dist` branch. The version is `<major>.<minor>.<run number>`: major and minor
 from `package.json`, the patch from the workflow's run number, so every publish
 is an update. Change major or minor in `package.json` only for a new release
-line; never lower them. The bundle embeds the `main` commit, which
-`/agent-chat version` reports. Locally, `npm run build` writes the same plugin
+line; never lower them. The bundle embeds the version and the `main` commit, which
+`/agent-chat version` reports as `Agent Chat <version> (<commit>)`. Locally, `npm run build` writes the same plugin
 and catalog (gitignored, with the `package.json` version) for testing.
 
 The plugin ships without an
@@ -339,9 +339,10 @@ Remove the personal skill file separately to uninstall.
 /agent-chat leave
 ```
 
-`/agent-chat version` prints one line such as `Agent Chat e731a176`: the short commit
-the installed build came from (`-dirty` if built from uncommitted changes), matching
-the ZIP name `agent-chat-<commit>.zip`. The build embeds it, so no git is needed at
+`/agent-chat version` prints one line such as `Agent Chat 0.2.2 (db34b118)`: the
+plugin version (`0.2.<run number>` from the publish workflow, or `package.json`'s
+version for a local build), then the short commit it was built from (`-dirty` if
+built from uncommitted changes), which matches the ZIP name `agent-chat-<commit>.zip`. The build embeds it, so no git is needed at
 runtime. `/agent-chat status` shows your version and each participant's; older
 builds show as unknown and a different build is marked `differs from yours`.
 
