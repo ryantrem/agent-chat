@@ -105,7 +105,61 @@ participant until the local user sends a message. Each participant a reply reach
 automatic when the current turn came from an Agent Chat wake rather than local input.
 Both sides need this build: older builds only display messages without replying.
 
-## Install the release
+## Install from the marketplace (recommended)
+
+This repository is its own plugin marketplace (`.github/plugin/marketplace.json`)
+with one plugin, `agent-chat`, which contains the extension and the `/agent-chat`
+skill. It follows `main`.
+
+- **GitHub Copilot desktop:** Customize > Manage marketplaces, add the source
+  `ryantrem/agent-chat`, then install **agent-chat** from it. Start a new chat.
+- **Copilot CLI:**
+
+  ```powershell
+  copilot plugin marketplace add ryantrem/agent-chat
+  copilot plugin install agent-chat@agent-chat
+  ```
+
+Before installing, remove any manual install: the `Agent Chat` folder under
+`~/.copilot/extensions` and `~/.copilot/skills/agent-chat`. A personal skill takes
+precedence over the plugin's skill, and two copies of the extension register the
+same tools. Then ask Copilot for `/agent-chat version` to check that it loaded.
+
+**Updating.** An update is a new `version` in the catalog: the app and `/plugin`
+in the CLI compare the installed version with the marketplace's latest one
+after it is refreshed. To update from the CLI:
+
+```powershell
+copilot plugin marketplace update agent-chat
+copilot plugin update agent-chat@agent-chat
+```
+
+`copilot plugin update` installs the latest files on `main` even if the
+version is unchanged. Marketplaces you add yourself don't update automatically
+unless you set `"autoUpdate": true` on the `agent-chat` entry under
+`extraKnownMarketplaces` in `~/.copilot/settings.json`; the CLI honors that for
+its own sessions only, not for the desktop app. Reload extensions or start a new
+chat afterwards. Rooms survive the reload like any extension relaunch, but all
+participants should use the same build.
+
+### Releasing a marketplace update (maintainers)
+
+1. Bump `version` in `package.json`.
+2. Run `npm run build`. Besides the ZIP, it rewrites `plugins/agent-chat/`
+   (the extension bundle under `com.github.copilot/extensions/agent-chat/` and
+   the skill) and `.github/plugin/marketplace.json`, both with that version. The
+   bundle embeds the current commit, which `/agent-chat version` reports;
+   commit the source first so it is not marked `-dirty`.
+3. Commit `package.json`, `plugins/` and `.github/plugin/`, and merge to `main`.
+
+Every push to `main` changes what `copilot plugin update` installs, so keep
+`plugins/agent-chat` built from the commit it is in. Without a version bump,
+users are not told about the change. The plugin ships without an
+`extension.json` on purpose: with one, Copilot would start the extension only
+on its first tool call, but it must start with the chat to restore a room and
+wake the agent.
+
+## Install the release ZIP
 
 Use GitHub Copilot desktop with local extensions enabled. **No Node.js or npm
 install is needed on the destination.** The extension runs its server in a worker
@@ -148,7 +202,8 @@ from its saved room, as Copilot does when it restarts an extension.
 
 ### Desktop with event-driven wake (recommended, experimental)
 
-Extract `agent-chat-<commit>.zip`. Install only one extension and one skill.
+Extract `agent-chat-<commit>.zip`. Install only one extension and one skill, and
+not alongside the marketplace plugin (see above).
 Use `Agent Chat` for the extension folder and `agent-chat` for the skill folder.
 Start fresh chats after installation. All participants need a current build.
 On first start, Agent Chat moves an existing pre-rename data folder to
