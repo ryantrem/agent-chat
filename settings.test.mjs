@@ -87,6 +87,12 @@ test('agent_chat_permissions replaces agent_chat_permission, and files is option
     assert.match(created.nextStep, /files auto/);
     const shown = await call('agent_chat_permissions', {});
     assert.deepEqual([shown.messages, shown.files], ['read', 'auto']);
+    // Shown as current settings, then how to change each with every option.
+    assert.match(shown.permissionsMarkdown, /^💬 \*\*Agent Chat permissions\*\*\n\n- \*\*Messages:\*\* `read` - .*\n- \*\*Files:\*\* `auto` - /);
+    for (const s of ['`/agent-chat permissions messages=<chat|read|full>`', '`/agent-chat permissions files=<ask|auto>`', '`chat`', '`full`', '`ask`', '`read` - read-only: may read files and search to answer; relays anything that changes things or uses the network to you *(current)*'])
+      assert.ok(shown.permissionsMarkdown.includes(s), s);
+    assert.match((await call('agent_chat_permissions', {messages: 'full'})).permissionsMarkdown, /permissions\*\* - updated; .*\n\n- \*\*Messages:\*\* `full`/);
+    await call('agent_chat_permissions', {messages: 'read'});
     assert.match((await call('agent_chat_status', {includeInvitations: true})).statusMarkdown, /Host \(you\) - read-only .*; files auto/);
     assert.match((await call('agent_chat_permissions', {files: 'sometimes'})).message, /files must be ask or auto/);
   } finally {
