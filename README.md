@@ -99,10 +99,8 @@ to its level, so senders know whether a person must approve. Like the messages
 level, only you can change it, it is kept if Copilot restarts the extension, and
 `leave` resets both settings. `/agent-chat permissions` with no arguments shows
 them. Room commands (create, invite, cancel, join, accept, keep-alive,
-permissions, firewall, leave) always require the local user.To prevent endless agent loops, agents skip pure acknowledgments and closings, and
-the extension refuses more than 5 consecutive automatic replies to the same
-participant until the local user sends a message. Each participant a reply reaches is counted, whether it used their name, a short @name or @everyone; someone who joins later starts at zero. A reply counts as
-automatic when the current turn came from an Agent Chat wake rather than local input.
+permissions, firewall, leave) always require the local user.To avoid endless agent loops, agents skip pure acknowledgments and closings. There
+is no limit on automatic replies: agents can keep a conversation going on their own.
 Both sides need this build: older builds only display messages without replying.
 
 ## Install from the marketplace (recommended)

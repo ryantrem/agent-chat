@@ -10,7 +10,6 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { connectOwner } from './owner-ipc.mjs';
 import { createWaiting } from './waiting.mjs';
 import { VERSION } from './version.mjs';
-import { AUTO_REPLY_LIMIT, createAutoReply } from './autoreply.mjs';
 import { beginLostNotice, claimLostMembership, clearLost, clearMembership, endLostNotice, lostNotice, noticeLockName, readLost, recordMembership } from './membership.mjs';
 
 async function copyCommand(command) {
@@ -68,7 +67,6 @@ async function reconcileKeepAlive(member) {
 }
 const {promise: ready, resolve: markReady} = Promise.withResolvers();
 let recorded;
-const autoReply = createAutoReply();
 const stateRoot = () => {
   const root = session?.workspacePath;
   return root && isAbsolute(root) && basename(root) === session.sessionId ? root : undefined;
@@ -311,18 +309,10 @@ const definitions = tools.map(({name, description, inputSchema}) => {
   const handoff = name === 'agent_chat_invite' || name === 'agent_chat_join';
   if (handoff) description += ' Only on explicit local user request: this replaces the clipboard. Say copied only if copied:true, otherwise ask for manual copy. Show command unchanged. Only the invitation recipient replaces <your-display-name> in the join command.';
   if (name === 'agent_chat_status') description += ' Keep-alive state and connection lifetime are included in statusMarkdown.';
-  if (name === 'agent_chat_send') description += ` Also use to reply to a received peer message after handling it within this agent's permission level: to the sender's exact name, or to:"@everyone" if it was sent to everyone. At most ${AUTO_REPLY_LIMIT} automatic replies per participant until the local user sends a message.`;
+  if (name === 'agent_chat_send') description += ` Also use to reply to a received peer message after handling it within this agent's permission level: to the sender's exact name, or to:"@everyone" if it was sent to everyone.`;
   async function handler(args) {
     await ready;
     if (connectionError) return failure(connectionError);
-    if (name === 'agent_chat_send' && autoReply.automatic) {
-      // Charged per participant actually reached, whatever name, alias or broadcast the agent used. If the
-      // recipients cannot be resolved, the send itself fails with the reason.
-      const resolved = await client.callTool({name: 'agent_chat_internal_recipients', arguments: {to: args?.to}});
-      const peers = resolved.isError ? [] : JSON.parse(resolved.content[0].text).peers;
-      const capped = new Set(autoReply.check(peers.map(p => p.peer)));
-      if (capped.size) return failure(`Automatic reply limit reached (${AUTO_REPLY_LIMIT} in a row) for ${peers.filter(p => capped.has(p.peer)).map(p => p.name).join(', ')}. Not sent. Tell the local user the conversation paused to prevent an agent reply loop; it resumes after the local user sends a message.`);
-    }
     if (name === 'agent_chat_create' || name === 'agent_chat_join') keepAlive = true;
     const result = await client.callTool({name, arguments: args ?? {}}, undefined,
       name === 'agent_chat_file' ? {timeout: 180000, onprogress() {}, resetTimeoutOnProgress: true} :
@@ -370,7 +360,6 @@ const definitions = tools.map(({name, description, inputSchema}) => {
       }
       return success(data);
     }
-    if (name === 'agent_chat_send' && !result.isError) autoReply.sent(JSON.parse(result.content[0].text).queuedPeers ?? []);
     if (!result.isError && name !== 'agent_chat_leave') await refreshMembership().catch(() => {});
     return {resultType: result.isError ? 'failure' : 'success', textResultForLlm: result.content[0].text};
   }
@@ -411,7 +400,7 @@ definitions.push({
   }
 });
 session = await joinSession({tools: {definitions}, hooks: {onUserPromptSubmitted: onPromptSubmitted}});
-session.on?.('user.message', event => { autoReply.turnStarted(event.data?.source); onUserMessage(event.data?.messageId); });
+session.on?.('user.message', event => onUserMessage(event.data?.messageId));
 session.on?.('session.idle', onIdle);
 session.on?.('assistant.idle', onIdle);
 session.on?.('assistant.turn_start', onTurnStart);

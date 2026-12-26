@@ -300,10 +300,7 @@ async function attach(transport, persistent, socket) {
   async function handle({params}, {signal, requestId}) {
     try {
       const args = params.arguments ?? {};
-      // Internal and unlisted, so agents never see it: resolves recipients for the desktop reply limit.
-      if (params.name === 'agent_chat_internal_recipients')
-        return {content: [{type: 'text', text: JSON.stringify(chat.recipients({to: args.to}))}]};
-      // Internal: the desktop adapter's session directory, where the room is kept so it survives a restart.
+        // Internal: the desktop adapter's session directory, where the room is kept so it survives a restart.
       if (params.name === 'agent_chat_internal_state')
         return {content: [{type: 'text', text: JSON.stringify(chat.useState({dir: args.dir}))}]};
       const schema = tools.find(t => t.name === params.name)?.inputSchema;

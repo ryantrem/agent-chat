@@ -1213,11 +1213,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
       const everyone = to === undefined || (typeof to === 'string' && to.trim() === '@everyone');
       const peers = targets(to, true);
       for (const l of peers) sendText(l, {kind: 'text', text, ...(everyone ? {everyone: true} : {})});
-      return {queuedTo: peers.map(l => l.name), queuedPeers: peers.map(l => l.peer)};
-    },
-    // The participants a send with this `to` would reach right now, for the desktop's automatic-reply limit.
-    recipients({to}) {
-      return {peers: targets(to, true).map(l => ({peer: l.peer, name: l.name}))};
+      return {queuedTo: peers.map(l => l.name)};
     },
     async file({path, to}, options) {
       check(to !== undefined, 'Specify file recipients');

@@ -7,27 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { createAutoReply } from './autoreply.mjs';
-
-test('automatic replies are capped per participant until local user input', () => {
-  const r = createAutoReply(2);
-  r.turnStarted('user');
-  for (let i = 0; i < 5; i++) { assert.deepEqual(r.check(['bob']), []); r.sent(['bob']); }
-
-  r.turnStarted('system');
-  r.sent(['bob']);
-  r.sent(['bob', 'carol']);
-  assert.deepEqual(r.check(['bob']), ['bob']);
-  assert.deepEqual(r.check(['carol']), []);
-  assert.deepEqual(r.check(['carol', 'bob']), ['bob']);
-  r.sent(['carol']);
-  assert.deepEqual(r.check(['dave', 'carol']), ['carol']);
-
-  r.turnStarted('automation-x');
-  assert.deepEqual(r.check(['bob']), ['bob']);
-  r.turnStarted(undefined);
-  assert.deepEqual(r.check(['bob', 'carol']), []);
-});
 test('received text says whether it was sent to everyone', {timeout: 120000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-reply-')));
   const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'};
