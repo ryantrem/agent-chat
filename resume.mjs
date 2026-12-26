@@ -87,9 +87,11 @@ function describe(type, t) {
 export const ownChecks = ufrag => msg => String(msg.getAttributeValue('USERNAME') ?? '').split(':')[0] === ufrag();
 
 // Generations: the offering side (fixed by peer ID) saves each generation before it sends checks with it, and uses
-// the next one each attempt. The answering side starts with credentials no check can match and takes up the first
-// newer generation the offering side's checks name, saving it (`onGeneration`, synchronously) before it answers.
+// the next one each attempt. The answering side starts with credentials no check can match and takes up each newer
+// generation the offering side's checks name, saving it (`onGeneration`, synchronously) before it answers.
 // So a generation that might be live on either side is saved on both, and every later attempt uses a newer one.
+// Up to this many generations ahead are taken up; the offering side uses one per attempt, a few seconds each.
+const AHEAD = 1000;
 // `gen` is the offering side's generation for this attempt, or the newest the answering side has taken up.
 export async function attempt({me, peer, mine, theirs, seen, gen, certificate, wait, signal, onGeneration}) {
   const offerer = me < peer;
@@ -100,13 +102,16 @@ export async function attempt({me, peer, mine, theirs, seen, gen, certificate, w
     iceIncomingCheckTimeout: Math.max(1, Math.ceil(wait / 1000)), maxMessageSize: 32768,
     iceFilterStunResponse: msg => ownChecks(() => local.ufrag)(msg) || (!offerer && !settled && follow(msg))});
   const credentials = () => { const ice = iceOf(pc); ice.localUsername = local.ufrag; ice.localPassword = local.pwd; };
-  // A check naming a newer generation of this side's credentials, which only the peer can derive. The first one
-  // switches this attempt to it; a later one (the offering side retried) ends the attempt so the next takes it up.
-  // The check itself is dropped; its retransmission finds the new credentials.
+  // A check naming a newer generation of this side's credentials, which only the peer can derive: this attempt
+  // switches to it in place and answers that check at once. A check is retransmitted for only about 1.5 s, so
+  // dropping it or binding the port again would miss the offering side's attempt on a slow host, every generation
+  // (0.2.9 live log: "Peer moved to a newer resume generation" until the window ended). werift picks the password
+  // for a check's response before this filter runs, so each generation that can be taken up is registered first.
   function follow(msg) {
     const ufrag = String(msg.getAttributeValue('USERNAME') ?? '').split(':')[0], g = generationOf(ufrag);
-    if (!(g > (current ?? gen)) || g > gen + 1000 || credentialsAt(mine.seed, g).ufrag !== ufrag) return false;
-    if (current !== undefined) { newer?.(Error('Peer moved to a newer resume generation')); return false; }
+    if (!(g > (current ?? gen)) || g > gen + AHEAD || credentialsAt(mine.seed, g).ufrag !== ufrag) return false;
+    // Once ICE is connected, the attempt is bound to that generation's checks; the next attempt takes this one up.
+    if (!['new', 'checking'].includes(pc.iceConnectionState)) { newer?.(Error('Peer moved to a newer resume generation')); return false; }
     onGeneration(g);
     current = g;
     local = credentialsAt(mine.seed, g);
@@ -116,7 +121,12 @@ export async function attempt({me, peer, mine, theirs, seen, gen, certificate, w
     ice.remoteUsername = remote.ufrag;
     ice.remotePassword = remote.pwd;
     for (const p of ice.protocols ?? []) if (p.localCandidate) p.localCandidate.ufrag = local.ufrag;
-    return false;
+    return true;
+  }
+  function expect() {
+    const ice = iceOf(pc);
+    if (offerer || !ice) return;
+    for (let g = gen + 1; g <= gen + AHEAD; g++) { const c = credentialsAt(mine.seed, g); ice.userHistory[c.ufrag] = c.pwd; }
   }
   // The whole attempt, including binding the port and setting descriptions, ends by the deadline.
   let expire, stage = 'bind';
@@ -150,7 +160,9 @@ export async function attempt({me, peer, mine, theirs, seen, gen, certificate, w
     } else {
       await pc.setRemoteDescription({type: 'offer', sdp: describe('offer', {...theirs, ...remote, candidates: withSeen(theirs.candidates, seen)})});
       credentials();
+      expect();
       await pc.setLocalDescription(await pc.createAnswer());
+      expect();
     }
     if (!pc.localDescription.sdp.includes(`a=ice-ufrag:${local.ufrag}`)) throw Error('Resume credentials not applied');
     stage = 'ice';

@@ -345,6 +345,8 @@ export function createChat(notify, confirmFile, sessionRoot) {
   // ones; the answering side waits longer, so the offering side's retries land while it listens.
   // The last failed resume, kept for status and in its own file so it outlives a lost room.
   let lastResumeFailure;
+  // Members whose link could not be resumed since this chat was last connected to anyone.
+  const unreachable = new Set();
   async function resumeLoop(rec, after) {
     const started = Date.now();
     let tries = 0, last;
@@ -378,18 +380,20 @@ export function createChat(notify, confirmFile, sessionRoot) {
     if (stateDir) writeFailure(stateDir, lastResumeFailure);
     if (!member) return;
     event({peer: rec.peer, name: rec.name, status: 'Direct connection lost; could not reconnect'});
-    if (restoring && !live().length && !away.size) {
-      const names = restoring;
-      restoring = undefined;
+    unreachable.add(rec.name);
+    // No one is left to talk to, and no one can reach this chat to readmit it: leave, and say how to rejoin.
+    if (!live().length && !away.size) {
+      const restarted = !!restoring, names = restoring ?? [...unreachable];
       const lostName = name;
       reset();
-      event({status: 'Room lost', announcement: `💬 Agent Chat restarted and could not reconnect to ${names.join(', ')}, so this chat left the room. Ask one of them for a fresh invitation, then run \`/agent-chat join ${lostName} <chat|read|full> <invitation-code>\`.`});
+      event({status: 'Room lost', announcement: `💬 Agent Chat ${restarted ? 'restarted and ' : ''}could not reconnect to ${names.join(', ')}, so this chat left the room. Ask one of them for a fresh invitation, then run \`/agent-chat join ${lostName} <chat|read|full> <invitation-code>\`.`});
     }
     queueMicrotask(pump);
   }
   function adopt(rec, pc, dc) {
     away.delete(rec.peer);
     restoring = undefined;
+    unreachable.clear();
     const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
       permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim,
       mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, outbox: rec.outbox};
@@ -425,6 +429,7 @@ export function createChat(notify, confirmFile, sessionRoot) {
     for (const rec of away.values()) rec.abort.abort();
     away.clear();
     room = name = lastFailure = permission = certificate = certificateSaved = restoring = undefined;
+    unreachable.clear();
     fileMode = 'ask';
     member = false;
     reserved.clear();

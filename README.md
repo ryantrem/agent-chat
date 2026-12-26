@@ -271,7 +271,8 @@ fingerprint. No invitation, no relay and no notice are needed; the reconnect
 takes about 10 s. Meanwhile the others list it as **reconnecting**, keep messages
 for it and deliver them once, and new joins wait. A member that does not return
 within 2 minutes is dropped with "Direct connection lost; could not reconnect".
-If none come back, the restarted chat leaves the room and says so. The same
+If that leaves a chat with no one connected (after its own restart or not), it
+leaves the room and says how to rejoin with a fresh invitation. The same
 resume also covers a link that drops for a few seconds. File transfers in
 progress are not resumed; send the file again. `leave` deletes the saved room.
 Each side also remembers the address it saw the other use on the live link and
@@ -283,7 +284,9 @@ which most do for this short gap.
 Each resume uses a new generation of both members' connection identities,
 derived from secrets agreed once over the original link, and each member saves a
 generation before it can go live. So restarts can follow each other, even one
-right after a resume, with nothing to agree in between. A room saved by an older
+right after a resume, with nothing to agree in between. The answering side takes
+up each newer generation in place and answers its first check at once, since a
+check is retransmitted for only about 1.5 s. A room saved by an older
 build cannot be resumed; the updated extension says so and leaves it. If a
 resume fails, the extension log records the stage it reached, the candidate
 pairs tried and the identity generation, and the session state

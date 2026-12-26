@@ -323,6 +323,9 @@ if (process.argv[2] === 'participant') {
       await until(() => !a.status().peers.some(p => p.name === 'B'), 'B dropped after the window', 60000);
       const events = await drain(() => a.read({}));
       assert.equal(events.filter(e => e.name === 'B' && /could not reconnect/.test(e.status)).length, 1);
+      // With no one left, A leaves instead of staying alone in a room no one can readmit it to (0.2.9 live log).
+      assert.match(events.find(e => e.status === 'Room lost')?.announcement ?? '', /could not reconnect to B, so this chat left the room.*\/agent-chat join A <chat\|read\|full> <invitation-code>/);
+      assert.equal(a.status().member, false);
       // The failed resume leaves evidence: in status, and in a file that outlives the room.
       const failure = a.status().lastResumeFailure;
       assert.equal(failure.peer, 'B');
