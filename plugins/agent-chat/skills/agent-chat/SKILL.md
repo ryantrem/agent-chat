@@ -138,24 +138,23 @@ remains on the clipboard. Never use a separate clipboard tool.
   Report each tool error once, in one message.
   Tell the user to send the accept code back to the actual `inviter` by name
   (including emoji) and ask them to run the accept command below.
-  When `You joined` arrives, show its `announcement` once, listing the other
-  participants followed immediately by both copyable message examples:
-  the quoted participant name (including emoji) and `@everyone`, as supplied.
-  Do not announce yourself by name, list individual connections or add file examples.
+  When `You joined` arrives, show its `announcement` once and verbatim: the
+  Participants and Your permissions tables, as in `/agent-chat status`, followed
+  by both copyable message examples: the quoted participant name (including
+  emoji) and `@everyone`, as supplied. Do not add other sections, list
+  individual connections or add file examples.
 - `/agent-chat accept <response>` - call `agent_chat_accept({answer})` with the
   full response as supplied, then `agent_chat_status({})`. Accept
   each explicitly supplied answer in any order without waiting for previous
   admissions. If `queued`, say queued, not connected. Report pending until `member:true`
   and the intended peer has `member:true` and a direct link. Do not poll.
   Use `/agent-chat status` as the next step while pending. If `connecting`
-  matches a directly connected member's peer ID, say exactly
-  “💬 <participant> joined the chat. Send a message:” with their actual display name and emoji.
-  Do not repeat an announcement already shown. Follow with the two examples:
-  `/agent-chat message @"<actual new member name>" Hello` and
-  `/agent-chat file @"<actual new member name>" "<absolute path>"`. Use the
-  example path in `nextStep`. Tell the user to replace it and confirm the send.
-  Substitute the exact name with emoji. Never choose a different connected
-  member. If admission failed, report it instead.
+  matches a directly connected member's peer ID, `nextStep` starts
+  “💬 <participant> joined the chat.” and has a one-row Participants table
+  for the new member, the rule that covers them, then the message and file
+  examples. Show it verbatim once; do not repeat an announcement already shown.
+  Tell the user to replace the example path and confirm the send. Never choose
+  a different connected member. If admission failed, report it instead.
   A participant who dropped without leaving (for example after an idle
   shutdown) can join again with the same display name using a fresh
   invitation; on wake show “rejoined” when the event has `rejoined:true`.
