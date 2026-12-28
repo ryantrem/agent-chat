@@ -12,8 +12,8 @@ const host = '@microsoft/copilot-sdk/extension';
 const git = (...args) => execFileSync('git', args, {encoding: 'utf8'}).trim();
 const commit = git('rev-parse', '--short=8', 'HEAD') + (git('status', '--porcelain') ? '-dirty' : '');
 const pkg = JSON.parse(await readFile('package.json', 'utf8')), {name, displayName, type, engines} = pkg;
-// The release workflow sets the published version (major.minor from package.json, patch from its run number).
-const version = process.env.AGENT_CHAT_VERSION || pkg.version;
+// The publish workflow sets the published version (major.minor from package.json, patch from its run number).
+const version = process.env.PLUGIN_VERSION || pkg.version;
 if (!/^\d{1,5}\.\d{1,5}\.\d{1,9}$/.test(version)) throw Error(`Invalid version ${version}`);
 const {outputFiles, metafile} = await build({
   entryPoints: ['extension.mjs', 'server.mjs'],
@@ -74,23 +74,18 @@ await writeFile(zipPath, zip);
 console.log(`${zipPath}: ${zip.length} bytes, ${packages.size} bundled packages`);
 
 // The same build as a marketplace plugin (Agent Plugins 1.0: skills/ plus the Copilot extension under
-// com.github.copilot/extensions/) and its catalog. Both are gitignored here; the release workflow publishes them on
-// the orphan dist branch, which is the marketplace. No extension.json: that would make
+// com.github.copilot/extensions/) in dist/plugin (gitignored). The repository's scripts/marketplace.mjs copies it to
+// the orphan dist branch, which is the marketplace, and lists it in the catalog. No extension.json: that would make
 // the runtime start the extension only on a tool call, but it must start with the chat to restore its room and wake.
 const description = 'Direct peer-to-peer chat and file transfer between Copilot agents on different machines.';
-const pluginDir = 'plugins/agent-chat', extDir = `${pluginDir}/com.github.copilot/extensions/agent-chat`;
+const pluginDir = 'dist/plugin', extDir = `${pluginDir}/com.github.copilot/extensions/agent-chat`;
 await rm(pluginDir, {recursive: true, force: true});
 await mkdir(extDir, {recursive: true});
 await mkdir(`${pluginDir}/skills/agent-chat`, {recursive: true});
 const json = value => JSON.stringify(value, null, 2) + '\n';
 await writeFile(`${pluginDir}/plugin.json`, json({$schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json', name: 'agent-chat',
-  version, description, author: {name: 'ryantrem'}, repository: 'https://github.com/ryantrem/agent-chat',
+  version, description, author: {name: 'ryantrem'}, repository: 'https://github.com/ryantrem/ghcp-plugins',
   keywords: ['agent-chat', 'peer-to-peer', 'webrtc', 'chat', 'file-transfer']}));
 await writeFile(`${pluginDir}/skills/agent-chat/SKILL.md`, entries['skills/agent-chat/SKILL.md']);
 for (const file of ['extension.mjs', 'server.mjs', 'package.json', 'THIRD_PARTY_NOTICES.txt']) await writeFile(`${extDir}/${file}`, entries[file]);
-await mkdir('.github/plugin', {recursive: true});
-await writeFile('.github/plugin/marketplace.json', json({name: 'agent-chat', owner: {name: 'ryantrem'},
-  metadata: {description: 'Agent Chat for GitHub Copilot', version},
-  plugins: [{name: 'agent-chat', description, version, author: {name: 'ryantrem'}, repository: 'https://github.com/ryantrem/agent-chat',
-    keywords: ['agent-chat', 'peer-to-peer', 'webrtc'], source: `./${pluginDir}`}]}));
 console.log(`${pluginDir}: plugin agent-chat ${version} (${commit})`);

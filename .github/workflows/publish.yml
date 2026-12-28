@@ -1,12 +1,20 @@
-# Publishes the marketplace plugin: builds main and commits only the plugin and its catalog to the orphan `dist`
-# branch, which users add as the marketplace `ryantrem/agent-chat#dist`. Each run is a new patch version, so
-# Copilot's plugin update check reports it.
-name: Publish plugin
+# Publishes the plugin marketplace. Every plugin lives in plugins/<name>/ with its own package.json (whose `test` and
+# `build` scripts must pass, and whose build writes the marketplace plugin to dist/plugin). A push to main builds and
+# tests only the plugins whose folder changed, then commits them with the catalog (.github/plugin/marketplace.json,
+# listing every plugin) to the orphan `dist` branch, which users add as the marketplace `ryantrem/ghcp-plugins#dist`.
+# Plugins that didn't change stay on dist as published. Each publish of a plugin is a new patch version, so Copilot's
+# plugin update check reports it.
+name: Publish plugins
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      plugins:
+        description: Plugins to build (space-separated folder names under plugins/); empty builds all
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -20,18 +28,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      # A failing test stops the run before anything is published.
-      - run: npm test
-      - name: Build
+          cache-dependency-path: plugins/*/package-lock.json
+      - run: node --test scripts/marketplace.test.mjs
+      - name: Find changed plugins
+        env:
+          BEFORE: ${{ github.event.before }}
+          REQUESTED: ${{ inputs.plugins }}
         run: |
-          minor=$(node -p "require('./package.json').version.split('.').slice(0, 2).join('.')")
-          echo "VERSION=$minor.${{ github.run_number }}" >> "$GITHUB_ENV"
-          AGENT_CHAT_VERSION="$minor.${{ github.run_number }}" npm run build
+          all=$(for d in plugins/*/; do [ -f "$d/package.json" ] && basename "$d"; done)
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            changed=${REQUESTED:-$all}
+          elif [ -z "$BEFORE" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            # A new branch or a rewritten history has nothing to compare with: build everything.
+            changed=$all
+          else
+            changed=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" -- plugins/ | cut -d/ -f2 | sort -u)
+          fi
+          plugins=""
+          for p in $changed; do
+            if [ -f "plugins/$p/package.json" ]; then plugins="$plugins $p"
+            elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then echo "::error::No plugin plugins/$p"; exit 1; fi
+          done
+          echo "PLUGINS=${plugins# }" >> "$GITHUB_ENV"
+          echo "Plugins to build: ${plugins:- none}"
+      # A failing test or build stops the run before anything is published.
+      - name: Test and build
+        run: |
+          for p in $PLUGINS; do
+            echo "::group::$p"
+            minor=$(node -p "require('./plugins/$p/package.json').version.split('.').slice(0, 2).join('.')")
+            (cd "plugins/$p" && npm ci && npm test && PLUGIN_VERSION="$minor.${{ github.run_number }}" npm run build)
+            echo "::endgroup::"
+          done
       - name: Commit to dist
         # Runs started on another branch (workflow_dispatch) only build and test.
         if: github.ref == 'refs/heads/main'
@@ -39,16 +73,19 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           if git ls-remote --exit-code --heads origin dist >/dev/null; then
-            git fetch --depth=1 origin dist
+            git fetch origin dist
             git worktree add publish FETCH_HEAD
             git -C publish checkout -B dist
           else
             git worktree add --orphan -b dist publish
           fi
-          git -C publish rm -rq --ignore-unmatch .
-          mkdir -p publish/.github/plugin
-          cp .github/plugin/marketplace.json publish/.github/plugin/
-          cp -r plugins publish/
+          # Unchanged plugins keep their published files; the catalog is rebuilt from every plugin on dist.
+          node scripts/marketplace.mjs publish $PLUGINS
           git -C publish add -A -f .
-          git -C publish commit -q -m "Agent Chat $VERSION from ${GITHUB_SHA::8}"
+          if git -C publish diff --cached --quiet; then
+            echo "dist is already up to date"
+            exit 0
+          fi
+          names=$(git -C publish diff --cached --name-only -- plugins/ | cut -d/ -f2 | sort -u | xargs)
+          git -C publish commit -q -m "Publish ${names:-catalog} (run ${{ github.run_number }}) from ${GITHUB_SHA::8}"
           git -C publish push origin dist
