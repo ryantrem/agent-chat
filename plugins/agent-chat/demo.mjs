@@ -106,7 +106,8 @@ async function start(name, home = join(dir, name)) {
       if (batch.some(e => e.status === 'You joined') && (batch.length !== 1 || nextStep))
         throw Error('Expected one self-contained guest announcement');
       if (opened && nextStep?.includes('/agent-chat message') &&
-          !nextStep.startsWith(`💬 ${opened.joined} joined the chat. Send a message:\n\`/agent-chat message @"${opened.name}" Hello\``))
+          !(nextStep.startsWith(`💬 ${opened.joined} joined the chat.\n\n### Participants (`) && nextStep.includes(`\n\n### Your permissions\n\n`) &&
+            nextStep.includes(`\n\nSend a message:\n\`/agent-chat message @"${opened.name}" Hello\``)))
         throw Error('Wrong confirmed join announcement');
       for (const event of batch) {
         if (predicate(event)) return event;
@@ -367,11 +368,9 @@ try {
   }
   async function verifyGuest(guest) {
     const notice = await guest.until(e => e.status === 'You joined');
-    if (notice.announcement !== [
-      `💬 You joined the chat. Other participants: ${notice.others.join(', ')}.`,
-      `\`/agent-chat message @"${notice.others[0]}" Hello!\``,
-      '`/agent-chat message @everyone Hello!`'
-    ].join('\n') ||
+    if (!notice.announcement.startsWith(`💬 You joined the chat.\n\n### Participants (${notice.others.length + 1})\n\n`) ||
+        !notice.announcement.includes('\n\n### Your permissions\n\n') ||
+        !notice.announcement.endsWith(`\n\nSend a message:\n\`/agent-chat message @"${notice.others[0]}" Hello!\`\n\`/agent-chat message @everyone Hello!\``) ||
         JSON.stringify([...notice.others].sort()) !== JSON.stringify(members.map(p => p.name).sort()))
       throw Error('Incorrect guest roster');
   }

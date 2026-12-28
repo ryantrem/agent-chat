@@ -74,6 +74,19 @@ test('an unadmitted join reports failure, is not membership and can be retried w
     assert.equal(retry.replacedPendingJoin, 'Host');
     await call(host, 'accept', {answer: retry.answer});
     await until(async () => (await call(guest, 'status')).member, 'retry admission');
+    // Both sides get the Participants and Your permissions tables of /agent-chat status, without the pending
+    // invitation the host still has or connection details, then the message examples.
+    const sections = text => text.split('\n\n').filter(p => p.startsWith('### ')).map(p => p.split('\n')[0]);
+    let hostNotice;
+    await until(async () => (hostNotice = (await call(host, 'read')).nextStep ?? '').startsWith('💬 Guest joined the chat.'), 'inviter join notice');
+    assert.deepEqual(sections(hostNotice), ['### Participants (2)', '### Your permissions'], hostNotice);
+    assert.match(hostNotice, /\n\| \*\*Host\*\* \(you\) \|[^\n]*\n\| \*\*Guest\*\* \| unverified \| - \| - \| full \| ask \|/, hostNotice);
+    assert.match(hostNotice, /\n\| @others \| full \| ask \| Guest \|\n\nSend a message:\n`\/agent-chat message @"Guest" Hello`/, hostNotice);
+    await until(async () => (await call(guest, 'read'), guest.events.some(e => e.status === 'You joined')), 'guest join notice');
+    const joined = guest.events.find(e => e.status === 'You joined').announcement;
+    assert.deepEqual(sections(joined), ['### Participants (2)', '### Your permissions'], joined);
+    assert.match(joined, /^💬 You joined the chat\.\n\n### Participants \(2\)\n\n\| Participant \|[^\n]*\n[^\n]*\n\| \*\*Guest\*\* \(you\) \|[^\n]*\n\| \*\*Host\*\* \| unverified \|/, joined);
+    assert.ok(joined.endsWith('| @others | full | ask | Host |\n\nSend a message:\n`/agent-chat message @"Host" Hello!`\n`/agent-chat message @everyone Hello!`'), joined);
     await call(host, 'cancel', {invitation: stale.invitation}).catch(() => {});
     await call(guest, 'read');
     assert.ok(!guest.events.some(e => /Replaced/.test(e.status ?? '')), 'Replacing a pending join is silent');

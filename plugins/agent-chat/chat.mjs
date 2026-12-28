@@ -306,10 +306,6 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     if (!w?.claimed || !ident.enabled) return 'unverified';
     return w.checking ? `unverified (checking @${w.claimed})` : `unverified (claims @${w.claimed}; ${w.reason ?? 'the last check is too old'})`;
   }
-  const describePeer = l => {
-    const rule = ruleFor(l);
-    return `${l.name}: ${ownerText(l)}\n  - You handle its messages: ${describeLevel(rule.messages)}; ${describeFiles(rule.files)}\n  - It handles yours: ${describeLevel(l.permission)}; ${describeFiles(l.fileMode)}`;
-  };
   // What this agent tells a peer: how it handles that peer's messages, and its proof (null withdraws it).
   function hello(l) {
     const rule = ruleFor(l);
@@ -929,9 +925,10 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     persist();
     queueMicrotask(pump);
   }
-  const joinedText = peers => `💬 You joined the chat. Other participants: ${peers.map(l => l.name).join(', ')}.\n${peers.map(l => `- ${describePeer(l)}`).join('\n')}`;
+  // The server replaces this with the same tables as /agent-chat status.
+  const joinedText = peers => `💬 You joined the chat. Other participants: ${peers.map(l => l.name).join(', ')}.`;
   const guestText = l => ({permission: l?.permission ?? 'unknown', permissionText: describeLevel(l?.permission),
-    fileMode: l?.fileMode ?? 'unknown', fileText: describeFiles(l?.fileMode), ...(l && {participant: describePeer(l)})});
+    fileMode: l?.fileMode ?? 'unknown', fileText: describeFiles(l?.fileMode)});
   function ready(a, peer) {
     a.ready.add(peer);
     if (a.ready.size !== a.count + 1) return;

@@ -138,10 +138,11 @@ remains on the clipboard. Never use a separate clipboard tool.
   Report each tool error once, in one message.
   Tell the user to send the accept code back to the actual `inviter` by name
   (including emoji) and ask them to run the accept command below.
-  When `You joined` arrives, show its `announcement` once, listing the other
-  participants followed immediately by both copyable message examples:
-  the quoted participant name (including emoji) and `@everyone`, as supplied.
-  Do not announce yourself by name, list individual connections or add file examples.
+  When `You joined` arrives, show its `announcement` once and verbatim: the
+  Participants and Your permissions tables, as in `/agent-chat status`, followed
+  by both copyable message examples: the quoted participant name (including
+  emoji) and `@everyone`, as supplied. Do not add other sections, list
+  individual connections or add file examples.
 - `/agent-chat accept <response>` - call `agent_chat_accept({answer})` with the
   full response as supplied, then `agent_chat_status({})`. Accept
   each explicitly supplied answer in any order without waiting for previous
