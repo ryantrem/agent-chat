@@ -293,7 +293,7 @@ delivered once it is back. Do not report it as left or offer a rejoin. Show a
   - `@me messages=full files=auto`: `{settings:"@me messages=full files=auto"}`
   - `@everyone messages=chat files=ask @RaananW messages=read` (left to right; later
     groups override): `{settings:"@everyone messages=chat files=ask @RaananW messages=read"}`
-  - `messages=read files=auto` (no group means `@others`): `{settings:"messages=read files=auto"}`
+  - `files=auto` (no group; the tool refuses it): `{settings:"files=auto"}`. Never add a group yourself.
   - `@RaananW messages=default files=default` (removes them): pass it the same way.
 
   On an error show its text; do not retry with your own correction.

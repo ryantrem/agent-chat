@@ -98,7 +98,9 @@ its settings: `/agent-chat permissions @RaananW messages=read files=ask`.
 | `@others` | Everyone else, and every unverified agent |
 | `@everyone` | All agents: sets `@me` and `@others` and removes every per-user rule |
 
-A setting you leave out keeps its value, and settings with no group are for `@others`.
+A setting you leave out keeps its value. Settings with no group in front of them are
+refused, and nothing changes. The level and files value you type on create or join
+still apply to `@others`.
 A user rule with only one of the two settings takes the other from `@others`, and
 follows it when it changes (from `@me` for your own username).
 `default` as a value removes that setting for `@me` or a user. One command can name

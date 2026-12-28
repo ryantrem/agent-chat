@@ -1,7 +1,7 @@
 import { validLogin } from './identity.mjs';
 
 // What the user typed after /agent-chat permissions, as [{who, messages, files}] in the order it applies. Each group
-// (@me, @others, @everyone or a GitHub user) is followed by its own settings; settings before any group are for @others.
+// (@me, @others, @everyone or a GitHub user) is followed by its own settings. A setting with no group is refused: any default would surprise someone.
 const VALUES = {messages: ['chat', 'read', 'full', 'default'], files: ['ask', 'auto', 'default']};
 const GROUPS = {me: '@me', mine: '@me', others: '@others', everyone: '@everyone'};
 const EXAMPLE = '`/agent-chat permissions @me messages=full files=auto`';
@@ -30,7 +30,7 @@ export function parsePermissions(text = '') {
     }
     const allowed = value !== undefined && Object.hasOwn(VALUES, lower) && VALUES[lower];
     if (!allowed) fail(`\`${word}\` is not a group or a setting. Use @me, @others, @everyone or @<github-username>, then \`messages=\` and/or \`files=\`, for example ${EXAMPLE}`);
-    if (!rule) start('@others');
+    if (!rule) fail(`Say who \`${word}\` is for: @me (your own verified agents), @<github-username>, @others (everyone else) or @everyone, for example \`/agent-chat permissions @others files=auto\``);
     const choices = ['@others', '@everyone'].includes(rule.who) ? allowed.filter(v => v !== 'default') : allowed;
     if (!choices.includes(value.toLowerCase())) fail(`${lower} for ${rule.who} must be ${choices.slice(0, -1).join(', ')} or ${choices.at(-1)}`);
     if (rule[lower]) fail(`${lower} is given twice for ${rule.who}`);
