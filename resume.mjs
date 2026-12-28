@@ -93,14 +93,19 @@ export const ownChecks = ufrag => msg => String(msg.getAttributeValue('USERNAME'
 // Up to this many generations ahead are taken up; the offering side uses one per attempt, a few seconds each.
 const AHEAD = 1000;
 // `gen` is the offering side's generation for this attempt, or the newest the answering side has taken up.
-export async function attempt({me, peer, mine, theirs, seen, gen, certificate, wait, signal, onGeneration}) {
+// `ports` is the range to bind in, which the caller holds. Only the offering side can use a port other than the
+// agreed one: the answering side sends nothing until a check reaches it there.
+export async function attempt({me, peer, mine, theirs, seen, gen, certificate, wait, signal, onGeneration, ports = [mine.port, mine.port]}) {
   const offerer = me < peer;
   let local = offerer ? credentialsAt(mine.seed, gen) : placeholder(), remote = offerer ? credentialsAt(theirs.seed, gen) : placeholder();
   let current = offerer ? gen : undefined, settled = false, newer;
+  // werift accepts only a range of two or more ports, but reads this array again when it binds.
+  const range = [1024, 65535];
   const pc = new RTCPeerConnection({iceServers: [], iceUseDefaultStunServer: false, iceUseTcp: false,
-    iceGatheringCompletion: 'blocking', icePortRange: [mine.port, Math.min(65535, mine.port + 1)], certificates: [certificate],
+    iceGatheringCompletion: 'blocking', icePortRange: range, certificates: [certificate],
     iceIncomingCheckTimeout: Math.max(1, Math.ceil(wait / 1000)), maxMessageSize: 32768,
     iceFilterStunResponse: msg => ownChecks(() => local.ufrag)(msg) || (!offerer && !settled && follow(msg))});
+  range.splice(0, 2, ...ports);
   const credentials = () => { const ice = iceOf(pc); ice.localUsername = local.ufrag; ice.localPassword = local.pwd; };
   // A check naming a newer generation of this side's credentials, which only the peer can derive: this attempt
   // switches to it in place and answers that check at once. A check is retransmitted for only about 1.5 s, so
@@ -165,6 +170,8 @@ export async function attempt({me, peer, mine, theirs, seen, gen, certificate, w
       expect();
     }
     if (!pc.localDescription.sdp.includes(`a=ice-ufrag:${local.ufrag}`)) throw Error('Resume credentials not applied');
+    // Nothing can arrive without a socket, so do not wait: the caller retries once the port is free.
+    if (!pc.localDescription.sdp.includes('a=candidate:')) throw Error('Resume port could not be bound');
     stage = 'ice';
     pc.iceConnectionStateChange.subscribe(s => { if (s === 'connected' && stage === 'ice') stage = 'dtls'; });
     pc.connectionStateChange.subscribe(s => { if (s === 'connected') stage = 'data channel'; });

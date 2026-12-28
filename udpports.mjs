@@ -65,8 +65,9 @@ const bound = result => typeof result !== 'string';
 const hostAddresses = () => Object.values(networkInterfaces()).flat()
   .filter(a => a && !a.internal && !/^(169\.254\.|fe80:)/i.test(a.address)).map(a => a.address);
 
-// Every Agent Chat process on this computer holds 127.0.0.1:port while it checks and then binds a port, so two
-// of them cannot both find one free and then collide. ICE never binds the loopback address itself.
+// Every Agent Chat process on this computer holds 127.0.0.1:port from before it checks and binds a port until the
+// link using it has ended, so two of them cannot both find one free and then collide, and a link that is being
+// resumed keeps its port while no ICE socket is bound to it. ICE never binds the loopback address itself.
 const guard = async port => { const socket = await bind(udp, LOOPBACK, port); return bound(socket) ? socket : undefined; };
 // Windows lets a wildcard socket and a socket bound to one address share a port, so neither shows whether the
 // other holds it: both have to be tried. Elsewhere a wildcard socket already makes the guard fail.
@@ -77,8 +78,14 @@ const wildcardFree = async port => {
   return bound(socket);
 };
 
-// Claims port if ICE can bind it on every one of addresses. Returns a function that ends the claim, to be called
-// once the ICE sockets are bound, or undefined if the port is taken.
+const releaser = held => { let done; held.unref(); return () => done ??= close(held); };
+// Holds port against every other Agent Chat link without checking whether an ICE socket is bound to it, such as
+// this link's own. Returns a function that ends the hold, or undefined if another link holds it.
+export async function holdPort(port) {
+  const held = await guard(port);
+  return held && releaser(held);
+}
+// Holds port if ICE can also bind it on every one of addresses. Returns as holdPort does.
 export async function claimPort(port, addresses = hostAddresses()) {
   const held = await guard(port);
   if (!held) return;
@@ -90,7 +97,7 @@ export async function claimPort(port, addresses = hostAddresses()) {
     // An address that just went away says nothing about the port.
     else if (['EADDRINUSE', 'EACCES'].includes(socket)) free = false;
   }
-  if (free) return () => close(held);
+  if (free) return releaser(held);
   await close(held);
 }
 
@@ -114,7 +121,7 @@ export async function bindInRange(create, address, [min, max]) {
 // Sets ice, the port range werift reads when it binds ICE sockets, to the first port that can be claimed scanning
 // [min, max] cyclically from a random port, so every port in the range is equally likely and hosts sharing one
 // range behind the same router rarely bind, and get mapped to, the same port. Returns a function that ends the
-// claim, to be called once werift has bound its sockets. Call under the gather lock.
+// claim, to be called once the link has ended. Call under the gather lock.
 export async function claimRandom(ice, [min, max], {random = Math.random, claim = claimPort} = {}) {
   const size = max - min + 1;
   const offset = Math.min(size - 1, Math.floor(random() * size));

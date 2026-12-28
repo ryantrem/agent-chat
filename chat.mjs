@@ -9,7 +9,7 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 import { dropReflexive, mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
-import { PORTS_ENV, claimRandom, configuredPorts, serialize } from './udpports.mjs';
+import { PORTS_ENV, claimRandom, configuredPorts, holdPort, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
 import { LOGIN_EXPECTED } from './permissionsyntax.mjs';
 import { sameLogin, validLogin, validStatement, noIdentity } from './identity.mjs';
@@ -495,10 +495,14 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     clearInterval(l.retryTimer);
     l.open = false;
     if (admission) abort('Peer disconnected during admission; retry with a fresh invitation');
-    // The port stays reserved until this connection is fully closed. Any UPnP mapping is kept for the resume
-    // and expires with its lease.
-    const closed = (async () => { try { l.dc?.close(); } catch {} await l.pc.close().catch(() => {}); })();
-    const rec = {...linkState(l), deadline: Date.now() + resumeWindow, abort: new AbortController()};
+    // The port stays held for the whole resume, so no new link can take it while its sockets are closed. Any UPnP
+    // mapping is kept for the resume and expires with its lease.
+    const rec = {...linkState(l), holds: l.holds ?? new Map(), deadline: Date.now() + resumeWindow, abort: new AbortController()};
+    const closed = (async () => {
+      await hold(rec, rec.mine.port);
+      try { l.dc?.close(); } catch {}
+      await l.pc.close().catch(() => {});
+    })();
     away.set(rec.peer, rec);
     persist();
     void resumeLoop(rec, closed);
@@ -509,20 +513,37 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   let lastResumeFailure;
   // Members whose link could not be resumed since this chat was last connected to anyone.
   const unreachable = new Set();
+  // The UDP ports a link or resume holds, each with the function that ends the hold.
+  async function hold(x, port) {
+    if (x.holds.has(port)) return true;
+    const release = port <= 65535 && await holdPort(port);
+    if (release) x.holds.set(port, release);
+    return !!release;
+  }
+  function releasePorts(x, keep = () => false) {
+    for (const [port, release] of x.holds ?? []) if (!keep(port)) { x.holds.delete(port); void release(); }
+  }
   async function resumeLoop(rec, after) {
+    try { await resumeLink(rec, after); } finally { if (!rec.adopted) releasePorts(rec); }
+  }
+  async function resumeLink(rec, after) {
     const started = Date.now();
     let tries = 0, last;
     // Closing a connection whose peer is gone can stall; its port is retried after at most a few seconds.
     await Promise.race([after, new Promise(resolve => setTimeout(resolve, 3000))]);
     while (away.get(rec.peer) === rec && !rec.abort.signal.aborted && rec.deadline > Date.now()) {
-      // The offering side saves each generation before its checks can use it (see attempt in resume.mjs).
-      if (me < rec.peer) { rec.gen = (rec.gen ?? 0) + 1; saveNow(); }
       try {
-        const {pc, dc} = await attempt({me, peer: rec.peer, mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen ?? 0, certificate,
+        const port = rec.mine.port, own = await hold(rec, port), next = me < rec.peer && await hold(rec, port + 1);
+        if (!own && !next) throw Error('Resume port is held by another link');
+        if (away.get(rec.peer) !== rec) return;
+        // The offering side saves each generation before its checks can use it (see attempt in resume.mjs).
+        if (me < rec.peer) { rec.gen = (rec.gen ?? 0) + 1; saveNow(); }
+        const {pc, dc} = await attempt({ports: [own ? port : port + 1, next ? port + 1 : port],
+          me, peer: rec.peer, mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen ?? 0, certificate,
           wait: Math.min(rec.deadline - Date.now(), me < rec.peer ? 5000 : 12000), signal: rec.abort.signal,
           onGeneration: g => { rec.gen = g; saveNow(); }});
         if (away.get(rec.peer) === rec) return adopt(rec, pc, dc);
-        return void pc.close().catch(() => {});
+        return void await pc.close().catch(() => {});
       } catch (e) {
         if (rec.abort.signal.aborted) return;
         tries++;
@@ -556,12 +577,15 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   function proveOnceResumed() { if (!away.size && !statement) setTimeout(() => void prove(), 1000).unref?.(); }
   function adopt(rec, pc, dc) {
     away.delete(rec.peer);
+    rec.adopted = true;
+    const bound = new Set((iceOf(pc)?.localCandidates ?? []).map(c => c.port));
+    releasePorts(rec, port => port === rec.mine.port || bound.has(port));
     proveOnceResumed();
     restoring = undefined;
     unreachable.clear();
     const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
       permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim, who: rec.who, about: rec.about,
-      mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, outbox: rec.outbox};
+      mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, outbox: rec.outbox, holds: rec.holds};
     links.add(l);
     if (!owners.has(l.who)) newOwner(l);
     watchState(l);
@@ -632,7 +656,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     function shutdown() {
       l.upnp?.release();
       l.dc?.close();
-      l.pc.close().catch(() => console.error('WebRTC close failed'));
+      l.pc.close().catch(() => console.error('WebRTC close failed')).finally(() => releasePorts(l));
     }
     if (!graceful) return shutdown();
     // Leave is ordered on the data channel. Let the recipient close it first.
@@ -760,7 +784,12 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       const gather = task => (icePorts ? gatherInRange : run => run())(async () => {
         check(links.has(l), 'Negotiation cancelled');
         if (l.timer === connectTimer) { clearTimeout(l.timer); l.timer = expire(); }
-        const release = icePorts && await claimRandom(icePorts, udpPorts.range);
+        if (icePorts) {
+          const release = await claimRandom(icePorts, udpPorts.range);
+          l.holds = new Map([[icePorts[0], release]]);
+          if (!links.has(l)) releasePorts(l);
+          check(links.has(l), 'Negotiation cancelled');
+        }
         let limit;
         try {
           return await Promise.race([task(), new Promise((_, reject) => {
@@ -768,7 +797,6 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
           })]);
         } finally {
           clearTimeout(limit);
-          await release?.();
         }
       });
       if (offer === undefined) {
@@ -1487,7 +1515,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       if (records.length) restoring = records.map(r => r.name);
       else proveOnceResumed();
       for (const r of records) {
-        const rec = {...r, outbox: Array.isArray(r.outbox) ? r.outbox.slice(-OUTBOX) : [], deadline: Date.now() + resumeWindow, abort: new AbortController()};
+        const rec = {...r, holds: new Map(), outbox: Array.isArray(r.outbox) ? r.outbox.slice(-OUTBOX) : [], deadline: Date.now() + resumeWindow, abort: new AbortController()};
         away.set(rec.peer, rec);
         void resumeLoop(rec);
       }
