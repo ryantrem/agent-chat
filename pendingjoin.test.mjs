@@ -15,7 +15,8 @@ test('an unadmitted join reports failure, is not membership and can be retried w
   // Invitations last 8 s; the guest gives up 8 + 30 + 2 s after the invitation was created. The 30 s
   // negotiation window leaves room for real WebRTC admission when test files run in parallel.
   const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0',
-    AGENT_CHAT_TEST_TIMING: '8000,30000,2000'};
+    // Not this machine's firewall range, which a running Agent Chat and parallel tests share.
+    AGENT_CHAT_UDP_PORTS: '44000-44999', AGENT_CHAT_TEST_TIMING: '8000,30000,2000'};
   const clients = [];
   async function peer() {
     const client = new Client({name: 'pending join test', version: '1'});

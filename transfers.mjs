@@ -10,7 +10,7 @@ const idle = testIdle || 30000;
 const offerWait = testOffer || 90000;
 
 // copy: how a verified file is copied to a custom folder (exclusive create); replaceable in tests.
-// autoAccept(size): whether an offer is accepted without asking (the local user's files=auto, within its size
+// autoAccept(link, size): whether an offer is accepted without asking (the local user's files=auto, within its size
 // limit). Such files are always saved to session files, never to a folder anyone else chose.
 export function transfers({root, send, event, notify, confirmFile, filename, sessionRoot, copy = copyFileAsync, autoAccept = () => false}) {
   const inbox = join(root, 'inbox');
@@ -222,7 +222,7 @@ export function transfers({root, send, event, notify, confirmFile, filename, ses
       l.incoming = {tx: m.tx, id: randomUUID(), name: m.name, size: m.size, offset: 0, hash: createHash('sha256')};
       receiving.add(l);
       arm(l, offerWait);
-      if (autoAccept(m.size)) return void review({}, l);
+      if (autoAccept(l, m.size)) return void review({}, l);
       l.incoming.waiting = true;
       notify('file-ready');
     } else if (m.kind === 'stream-ack' || m.kind === 'stream-reject') {

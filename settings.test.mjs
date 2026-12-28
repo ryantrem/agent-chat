@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 process.env.AGENT_CHAT_LAN_ONLY = '1';
 process.env.AGENT_CHAT_UPNP = '0';
 const { createChat } = await import('./chat.mjs');
+import { parsePermissions } from './permissionsyntax.mjs';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (ok, what, ms = 30000) => { for (const end = Date.now() + ms; !ok(); await sleep(100)) assert.ok(Date.now() < end, what); };
 const peer = (chat, name) => chat.status().peers.find(p => p.name === name && p.member);
@@ -44,8 +45,8 @@ test('files on create and join, shown to peers, never changed by a peer', {timeo
     assert.deepEqual([b.status().fileMode, b.status().permission, c.status().fileMode, c.status().permission], ['ask', 'chat', 'ask', 'full'],
       'a peer’s change never changes this side');
     assert.equal(a.status().permission, 'read');
-    assert.deepEqual(a.permissions({}), {messages: 'read', files: 'auto', changed: false,
-      messagesText: a.permissions({}).messagesText, filesText: a.permissions({}).filesText}, 'no arguments shows the settings');
+    const {messages, files, changed: none} = a.permissions({});
+    assert.deepEqual({messages, files, none}, {messages: 'read', files: 'auto', none: false}, 'no arguments shows the settings');
   } finally {
     await Promise.allSettled([a, b, c].map(chat => chat.leave()));
   }
@@ -72,7 +73,7 @@ test('agent_chat_permissions replaces agent_chat_permission, and files is option
     const {tools} = await client.listTools();
     const tool = name => tools.find(t => t.name === name);
     assert.equal(tool('agent_chat_permission'), undefined);
-    assert.deepEqual(Object.keys(tool('agent_chat_permissions').inputSchema.properties), ['messages', 'files']);
+    assert.deepEqual(Object.keys(tool('agent_chat_permissions').inputSchema.properties), ['settings']);
     assert.deepEqual(tool('agent_chat_permissions').inputSchema.required, []);
     for (const name of ['agent_chat_create', 'agent_chat_join']) {
       assert.deepEqual(tool(name).inputSchema.properties.files.enum, ['ask', 'auto']);
@@ -87,14 +88,34 @@ test('agent_chat_permissions replaces agent_chat_permission, and files is option
     assert.match(created.nextStep, /files auto/);
     const shown = await call('agent_chat_permissions', {});
     assert.deepEqual([shown.messages, shown.files], ['read', 'auto']);
-    // Shown as current settings, then how to change each with every option.
-    assert.match(shown.permissionsMarkdown, /^💬 \*\*Agent Chat permissions\*\*\n\n- \*\*Messages:\*\* `read` - .*\n- \*\*Files:\*\* `auto` - /);
-    for (const s of ['`/agent-chat permissions messages=<chat|read|full>`', '`/agent-chat permissions files=<ask|auto>`', '`chat`', '`full`', '`ask`', '`read` - read-only: may read files and search to answer; relays anything that changes things or uses the network to you *(current)*'])
+    // The rules in the order they apply, then how to change each with every option.
+    const rules = r => r.permissionsMarkdown.split('### Your permissions\n\n')[1].split('\n\n')[0].split('\n').slice(2);
+    assert.match(shown.permissionsMarkdown, /^💬 \*\*Agent Chat permissions\*\*\n\n### Your permissions\n\n\| Who \| Messages \| Files \| Applies to \|\n/);
+    assert.deepEqual(rules(shown), ['| @me | full | auto | - |', '| @others | read | auto | - |']);
+    for (const s of ['permissions @me messages=<chat|read|full>', 'permissions @others messages=<chat|read|full>', 'permissions @everyone messages=<chat|read|full>', '@<github-username> messages=default files=default', '`chat` - ', '`ask` - '])
       assert.ok(shown.permissionsMarkdown.includes(s), s);
-    assert.match((await call('agent_chat_permissions', {messages: 'full'})).permissionsMarkdown, /permissions\*\* - updated; .*\n\n- \*\*Messages:\*\* `full`/);
-    await call('agent_chat_permissions', {messages: 'read'});
-    assert.match((await call('agent_chat_status', {includeInvitations: true})).statusMarkdown, /Host \(you\) - read-only .*; files auto/);
-    assert.match((await call('agent_chat_permissions', {files: 'sometimes'})).message, /files must be ask or auto/);
+    const updated = await call('agent_chat_permissions', {settings: '@Someone messages=chat'});
+    assert.match(updated.permissionsMarkdown, /permissions\*\* - updated;/);
+    assert.deepEqual(rules(updated), ['| @me | full | auto | - |', '| @Someone | chat | auto | - |', '| @others | read | auto | - |'], 'one person’s setting leaves everyone else’s alone');
+    assert.deepEqual((await call('agent_chat_permissions', {settings: '@someone messages=default'})).people, []);
+    assert.deepEqual(rules(await call('agent_chat_permissions', {settings: '@me messages=chat @RaananW messages=read files=ask @others files=ask'})),
+      ['| @me | chat | auto | - |', '| @RaananW | read | ask | - |', '| @others | read | ask | - |'], '@others leaves this user’s own agents alone');
+    // Left to right: @everyone clears what came before it, and what follows overrides it.
+    const ordered = ['| @me | chat | ask | - |', '| @RaananW | read | ask | - |', '| @others | chat | ask | - |'];
+    assert.deepEqual(rules(await call('agent_chat_permissions', {settings: '@me messages=full @Someone messages=full @everyone messages=chat files=ask @RaananW messages=read'})), ordered);
+    // The old form is refused with the new one, and a mistake anywhere changes nothing.
+    for (const [settings, error] of [['mine=full', /permissions @me messages=full`/], ['@RaananW=default', /@RaananW messages=default files=default`/], ['@everyone messages=full files=auto @-bad messages=read', /expects a GitHub username/], ['@everyone messages=full @me files=no', /files for @me must be/]]) {
+      assert.match(String((await call('agent_chat_permissions', {settings})).message), error);
+      assert.deepEqual(rules(await call('agent_chat_permissions', {})), ordered, settings);
+    }
+    const shownIdentity = await call('agent_chat_identity', {});
+    assert.match(shownIdentity.identityMarkdown, /unverified: GitHub is not used in LAN-only mode/);
+    await call('agent_chat_permissions', {settings: 'messages=read files=auto'});
+    const {statusMarkdown, machine} = await call('agent_chat_status', {includeInvitations: true});
+    assert.equal(machine, hostname());
+    assert.match(statusMarkdown, /\| \*\*Host\*\* \(you\) \| unverified \| - \| [^|]+ \| - \| - \| development \|/);
+    assert.ok(statusMarkdown.includes('### Your permissions\n\n| Who | Messages | Files | Applies to |\n|---|---|---|---|\n| @me | chat | ask | - |\n| @RaananW | read | auto | - |\n| @others | read | auto | - |\n\n### Pending'), statusMarkdown);
+    assert.match(statusMarkdown, /Others see this agent as unverified: GitHub is not used in LAN-only mode/);
   } finally {
     await client.close().catch(() => {});
     rmSync(home, {recursive: true, force: true});
@@ -114,4 +135,15 @@ test('join and accept accept a whole pasted command as the token', {timeout: 600
   } finally {
     await Promise.allSettled([a.leave(), b.leave()]);
   }
+});
+
+test('permission settings follow the group they are for', () => {
+  assert.deepEqual(parsePermissions(), []);
+  assert.deepEqual(parsePermissions('messages=read files=auto'), [{who: '@others', messages: 'read', files: 'auto'}]);
+  assert.deepEqual(parsePermissions('files=ask  @Me messages=full @RaananW messages=read files=default @Everyone messages=chat'),
+    [{who: '@others', files: 'ask'}, {who: '@me', messages: 'full'}, {who: '@RaananW', messages: 'read', files: 'default'}, {who: '@everyone', messages: 'chat'}]);
+  for (const [text, error] of [['others=read files=auto', /permissions @others messages=read`/], ['mine=auto', /permissions @me files=auto`/], ['@bob=read', /permissions @bob messages=read`/], ['mine messages=full', /Use `@me`/],
+    ['@me', /Say what to set for @me/], ['@me @bob files=ask', /Say what to set for @me/], ['full', /not a group or a setting/], ['Bob messages=full', /`Bob` is not a group/], ['@"Bob B" files=ask', /expects a GitHub username/],
+    ['messages=default', /for @others must be chat, read or full/], ['@everyone files=default', /for @everyone must be ask or auto/], ['@me files=sometimes', /must be ask, auto or default/], ['@me files=ask files=auto', /given twice/]])
+    assert.throws(() => parsePermissions(text), error, text);
 });

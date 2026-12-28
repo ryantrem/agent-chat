@@ -28,7 +28,7 @@ function setup(receivers, {copy} = {}) {
       event: e => r.events.push(e), filename: n => typeof n === 'string', sessionRoot: async () => session,
       notify: () => { r.notified++; setTimeout(() => void r.files.review({}), approveAfter); },
       confirmFile: async () => { r.confirms++; return folder ? {folder} : true; }, ...(copy && {copy}),
-      ...(autoLimit !== undefined && {autoAccept: size => size <= autoLimit})});
+      ...(autoLimit !== undefined && {autoAccept: (_, size) => size <= autoLimit})});
     const toReceiver = {name, peer: name, open: true, remote: r}, toSender = {name: 'Sender', peer: 'sender', open: true};
     toReceiver.back = toSender;
     toSender.back = toReceiver;

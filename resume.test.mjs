@@ -50,7 +50,7 @@ export async function joinSession({tools, hooks}) {
   process.stdin.setEncoding('utf8').on('data', chunk => {
     buffer += chunk;
     for (let i; (i = buffer.indexOf('\\n')) >= 0;) {
-      const {id, name, args, hangNext, hold, release, leftover, turn, idle, userPrompt, stickNext} = JSON.parse(buffer.slice(0, i));
+      const {id, name, args, hangNext, hold, release, leftover, turn, idle, userPrompt, stickNext, rename} = JSON.parse(buffer.slice(0, i));
       buffer = buffer.slice(i + 1);
       // Wakes an earlier process left stuck (same display text, older prompt), next to the user's own message.
       if (leftover) {
@@ -58,6 +58,7 @@ export async function joinSession({tools, hooks}) {
         stuck.push([{source: 'user', prompt: 'user message'}, 'user' + ++ids]);
         continue;
       }
+      if (rename) { fire('session.title_changed', {title: rename}); continue; }
       if (hangNext) { globalThis.hangNext = true; continue; }
       if (stickNext) { globalThis.stickNext = true; continue; }
       if (hold) { globalThis.held = []; continue; }
@@ -90,7 +91,7 @@ export async function joinSession({tools, hooks}) {
       send2(message, messageId);
       return messageId;
     },
-    rpc: {tasks: {
+    rpc: {name: {async get() { if (process.env.FAKE_TITLE === 'fail') throw Error('unsupported'); return process.env.FAKE_TITLE ? {name: process.env.FAKE_TITLE} : null; }}, tasks: {
       async register() { task = true; return {task: {id: 'task', sequence: 0, status: 'running'}}; },
       async update({update}) { task = false; return {task: {status: update.kind}}; }
     }, queue: {
@@ -112,6 +113,35 @@ async function bundle(dir) {
     platform: 'node', format: 'esm', bundle: true, plugins: [sdk], logLevel: 'error',
     banner: {js: `import {createRequire} from 'node:module';const require=createRequire(import.meta.url);`}});
 }
+
+test('status shows this chat’s current session name, or none when Copilot has none', {timeout: 60000}, async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-title-')));
+  const children = [];
+  try {
+    await bundle(home);
+    const start = FAKE_TITLE => {
+      const child = spawn(process.execPath, [join(home, 'extension.mjs')], {env: {...process.env, HOME: home, USERPROFILE: home, FAKE_TITLE, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'}, stdio: ['pipe', 'pipe', 'inherit']});
+      children.push(child);
+      const lines = createInterface({input: child.stdout});
+      const say = value => child.stdin.write(JSON.stringify(value) + '\n');
+      return {say, status: async () => {
+        const reply = new Promise(resolve => lines.on('line', l => { const v = JSON.parse(l); if (v.id === 's') resolve(v.result); }));
+        say({id: 's', name: 'agent_chat_status', args: {}});
+        return JSON.parse((await reply).textResultForLlm);
+      }};
+    };
+    const shows = async (p, name) => { for (const end = Date.now() + 10000; (await p.status()).session !== name; await sleep(100)) assert.ok(Date.now() < end, name); };
+    const named = start('First name');
+    await shows(named, 'First name');
+    named.say({rename: 'Second name'});
+    named.say({rename: 'Second name'});
+    await shows(named, 'Second name');
+    for (const none of ['', 'fail']) assert.equal((await start(none).status()).session, undefined);
+  } finally {
+    for (const c of children) if (c.exitCode === null) { c.kill(); await once(c, 'exit'); }
+    await rm(home, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
+  }
+});
 
 test('a resumed chat reports a lost room once, and not after leave or owner reattach', {timeout: 90000}, async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-resume-')));
@@ -531,6 +561,25 @@ async function harness(t, prefix, n, extraEnv = {}) {
   const total = () => Object.entries(seen).reduce((sum, [kind, list]) => kind === 'defs' ? sum : sum + list.length, 0);
   return {seen, log, control, host, raw, until, guest, total};
 }
+
+test('status keeps connection details in their own section, after every pending invitation', win, async t => {
+  const h = await harness(t, 'sections', 6);
+  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  const commands = [(await h.host('agent_chat_invite')).command, (await h.host('agent_chat_invite')).command];
+  const {statusMarkdown} = await h.host('agent_chat_status', {includeInvitations: true});
+  t.diagnostic(statusMarkdown.replace(/p3s\.\S+/g, 'p3s.<code>'));
+  const sections = statusMarkdown.split(/^### /m).slice(1);
+  assert.deepEqual(sections.map(x => x.split('\n')[0]), ['Participants (1)', 'Your permissions', 'Pending invitations (2)', 'Connection details']);
+  const blocks = sections[2].split(/(?=^\*\*#)/m).slice(1);
+  assert.equal(blocks.length, 2);
+  blocks.forEach((b, n) => {
+    assert.match(b, new RegExp(`^\\*\\*#${n + 1} · Expires at .+\\*\\*\n`));
+    assert.equal(b.trimEnd().split('\n').slice(1).join('\n'), '```text\n' + commands[n] + '\n```');
+  });
+  const details = [...sections[3].matchAll(/^\*\*(.+?):\*\*/gm)].map(m => m[1]);
+  assert.deepEqual(details, ['UPnP', 'UDP ports', 'Keep-alive', 'Connection lifetime']);
+  assert.doesNotMatch(sections.slice(0, 3).join(''), /UPnP|UDP ports|Keep-alive|Connection lifetime/);
+});
 
 // Review finding 1: with keep-alive on, a wake sent during the agent's turn got stuck behind the keep-alive
 // task, and every later wake queued behind it. Now a wake waits for the turn to end, then runs at once.

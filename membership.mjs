@@ -51,14 +51,18 @@ export async function recordMembership(root, {name, others}, pid = process.pid) 
 export async function clearMembership(root, {ownedBy} = {}) {
   if (ownedBy !== undefined && (await readRecord(current(root)))?.pid !== ownedBy) return;
   await remove(current(root));
+  await removeTemps(root, 'agent-chat-membership-v1.json.');
 }
 
 export async function clearLost(root) {
   await remove(lost(root));
-  // A process stopped mid-write can leave a temporary copy of the record behind.
-  const prefix = 'agent-chat-membership-lost-v1.json.';
-  for (const n of await readdir(root).catch(() => [])) if (n.startsWith(prefix) && n.endsWith('.tmp')) await remove(join(root, n)).catch(() => {});
+  await removeTemps(root, 'agent-chat-membership-lost-v1.json.');
   await remove(noticeLock(root));
+}
+
+// A process stopped mid-write can leave a temporary copy of a record behind.
+async function removeTemps(root, prefix) {
+  for (const n of await readdir(root).catch(() => [])) if (n.startsWith(prefix) && n.endsWith('.tmp')) await remove(join(root, n)).catch(() => {});
 }
 
 async function pendingLost(root) {

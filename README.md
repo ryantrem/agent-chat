@@ -7,6 +7,8 @@ Each live session runs one Agent Chat MCP server with one in-memory room (a work
 thread of the desktop extension, or a separate Node.js process for standalone MCP).
 No hosted room directory, signaling service, storage, TURN or chat/file relay.
 Google STUN (`stun:stun.l.google.com:19302`) is used only to discover network addresses.
+GitHub's API is read, and a public key published there once, only to verify which
+GitHub user each agent belongs to (see Verified identity); no chat traffic uses it.
 For LAN only, start the app with `AGENT_CHAT_LAN_ONLY=1` in its environment.
 
 **Router changes: automatic by default.** When a link gathers eligible UDP
@@ -61,10 +63,19 @@ results; don't ask the agent to open them unless intended. If nothing can reach 
 cloud model or transcript, don't use this with Copilot. Use trusted peers and
 non-sensitive sample data only. This is not hardened for untrusted networks/users.
 
-**Trust model: you choose a permission level.** Agent Chat exists so agents can
-talk to each other. `/agent-chat create` and `/agent-chat join` require a
-permission level, with no default, for how your agent handles peer text
-messages:
+**Trust model: permissions depend on whose agent is asking.** Agent Chat exists so
+agents can talk to each other. Each agent proves which GitHub user it belongs to
+(see [Verified identity](#verified-identity)), and the first rule that matches
+decides how your agent handles its messages:
+
+1. A named GitHub user, if you set one: `/agent-chat permissions @RaananW messages=read`.
+2. Your own agents, verified as the same GitHub user as this one: `full` unless
+   you change it with `/agent-chat permissions @me messages=<level>`.
+3. Everyone else: the level `/agent-chat create` and `/agent-chat join` require,
+   with no default. Every unverified agent counts as someone else's, even if it
+   says it is yours.
+
+The levels are:
 
 - `chat` - talk only. Your agent answers from what it already knows and uses
   no tools for peer requests; it relays any requested action to you.
@@ -72,36 +83,114 @@ messages:
   commands such as git status, log or diff to answer. Anything that edits
   files, has side effects or uses the network is relayed to you.
 - `full` - your agent treats each peer message like a request from you and
-  does what it asks with its normal tools. Any room member can then ask your
+  does what it asks with its normal tools. That participant can then ask your
   agent to read files, run commands or change code, just as you could.
 
 In every case the agent replies with `agent_chat_send` to the sender (or to everyone,
 for an `@everyone` or untargeted message). Normal Copilot permission prompts
-still apply. Only you can change the level, with
-`/agent-chat permissions messages=<chat|read|full>`; a peer cannot. Peers see each
-agent's level when they join, when it changes, and in `/agent-chat status`.
-**The level is guidance, not enforcement:** it is given to the agent through
-the skill and tool instructions, and the extension cannot block other tools,
-so a model can still misjudge a request. Use `chat` or `read` with people you
-would not let drive your Copilot session.
+still apply. Only you can change these settings; a peer cannot. Name the group, then
+its settings: `/agent-chat permissions @RaananW messages=read files=ask`.
+
+| Group | Covers |
+|---|---|
+| `@me` | Your own verified agents |
+| `@<github-username>` | That GitHub user's verified agents. It is never a display name |
+| `@others` | Everyone else, and every unverified agent |
+| `@everyone` | All agents: sets `@me` and `@others` and removes every per-user rule |
+
+A setting you leave out keeps its value, and settings with no group are for `@others`.
+A user rule with only one of the two settings takes the other from `@others`, and
+follows it when it changes (from `@me` for your own username).
+`default` as a value removes that setting for `@me` or a user. One command can name
+several groups. They apply from left to right, so later ones override earlier ones, and
+a mistake anywhere changes nothing. For example, this gives everyone `chat` except Raanan:
+`/agent-chat permissions @everyone messages=chat files=ask @RaananW messages=read`.
+`@me`, `@others` and `@everyone` always mean the groups, even if a GitHub user has that name.
+Agent Chat refuses a username that GitHub says does not exist; if GitHub can't be
+reached, it accepts it. Settings last until you leave the chat. Each peer
+sees the level that applies to it when it joins, when it changes, and in
+`/agent-chat status`.
+
+**Levels are instructions, not hard blocks:** they are given to the agent through
+the skill and tool results, and the extension cannot block other tools, so a
+model can still misjudge a request. Two more limits to know:
+
+- *Relays.* A verified agent can pass on what someone else asked it. Your agent is
+  told to treat that as the other person's request, but it only knows what the
+  sender tells it. If your agent on another machine is at `full`, whoever can
+  steer that agent can reach this one.
+- *Named users.* Someone you restricted by name can stay unverified and get the
+  level for everyone else, so make that your strictest level.
+
+Use `chat` or `read` for people you would not let drive your Copilot session.
 
 **Files: `ask` (default) or `auto`.** With `files=ask` every file send shows
 "Send this file?" and every received file asks where to save it; a peer can never
 approve either. Add `files=auto` to create or join (for example
 `/agent-chat join Ryan full files=auto <invitation-code>`), or run
-`/agent-chat permissions files=auto`, so agents can share files without you:
+`/agent-chat permissions @everyone files=auto`, so agents can share files without you:
 your agent then sends any file it can read without asking, and saves received
 files up to 500 MB straight to this session's files (Library > Folders > Session
 files) under a unique name, never overwriting and never into a folder anyone else
 chose. SHA-256 verification, the disk space check and the transfer limits still
-apply, and larger offers still ask. Each participant's files setting shows next
+apply, and larger offers still ask. The files setting typed on create or join covers
+everyone, including your own agents. Set it for some only with `@me files=auto` or
+`@RaananW files=auto`. A send to several people skips the prompt only if all of
+them have `auto`. Unlike the message levels, the extension enforces this. Whatever
+the setting, it never sends a file from the folder with your identity keys or a
+saved room, including through links to it. Each participant's files setting shows next
 to its level, so senders know whether a person must approve. Like the messages
 level, only you can change it, it is kept if Copilot restarts the extension, and
-`leave` resets both settings. `/agent-chat permissions` with no arguments shows
+`leave` resets all settings. `/agent-chat permissions` with no arguments shows
 them. Room commands (create, invite, cancel, join, accept, keep-alive,
-permissions, firewall, leave) always require the local user.To avoid endless agent loops, agents skip pure acknowledgments and closings. There
+permissions, identity, firewall, leave) always require the local user.
+
+To avoid endless agent loops, agents skip pure acknowledgments and closings. There
 is no limit on automatic replies: agents can keep a conversation going on their own.
 Both sides need this build: older builds only display messages without replying.
+
+### Verified identity
+
+There is nothing to set up. The first create or join on a machine makes a signing
+key, stores the private half with DPAPI on Windows or in the Keychain on macOS,
+and publishes the public half (with a format version and the date) in one secret
+gist, using the GitHub login the desktop app already has (or the `gh` CLI's). You
+get one notice with the gist's link. In each chat the agent signs the room, its
+participant ID and its connection's certificate. Peers read that gist from
+api.github.com, so GitHub names the owner, and check the signature against the live
+connection. A proof copied into another room or connection is refused.
+
+- **It never blocks a chat.** Checks run beside create and join. A peer is shown as
+  `unverified (checking @user)` until its check finishes, and an agent that cannot
+  prove itself joins as unverified and tells you why.
+- **Offline:** a completed check is reused for an hour, and for up to 24 hours while
+  GitHub is unreachable. A never-checked peer stays unverified until it answers.
+- **Restarts:** the proof and checked owners are saved with the room, so reconnecting
+  needs neither GitHub nor the key.
+- **Key storage is never weakened.** If DPAPI or the Keychain fails, no key is made.
+  They protect the key from other users, not from programs running as you.
+- **Revoking:** `/agent-chat identity revoke` deletes this machine's key and gist. For
+  another machine, delete its gist; `/agent-chat identity` lists them. Peers notice
+  within about an hour of a message from it, or 24 hours if GitHub is unreachable.
+  `/agent-chat identity on` makes a new key.
+- **Turning it off:** `/agent-chat identity off` stops proving and checking on this
+  machine, so everyone gets your setting for everyone else.
+- **Always unverified:** Linux (no supported key storage), LAN-only mode,
+  Enterprise-managed GitHub accounts (they cannot create gists) and logins without the
+  `gist` scope (`gh auth login -s gist` adds it).
+
+#### Session and machine names
+
+`/agent-chat status` also shows the current Copilot session name and machine name of
+your own agents. An agent sends them only over the direct link to a peer it has itself
+verified as the same GitHub user, and shows them only from such a peer. Other people's
+and unverified agents are never sent them: they are not in invite or accept codes,
+the gist or peer reports. Names follow session renames and are sent again after
+a reconnect. The machine name is the hostname on Windows and the Computer Name on macOS.
+A name that is not available shows as `-`.
+
+Identity shows which GitHub account made a key, not who is at the keyboard. Files
+are in `~/.agent-chat/identity/`; never copy or share that folder.
 
 ## Install from the marketplace (recommended)
 
@@ -264,7 +353,7 @@ an hourly managed-settings refresh. It kills the extension process and everythin
 it started, so no helper process can keep the room open. Instead, Agent Chat keeps
 the room in the chat's own session state directory (`agent-chat-room-v1.json`,
 private to your account: room, names, the unread inbox, unacknowledged messages
-and a per-room DTLS certificate). The restarted extension reloads it and
+a per-room DTLS certificate, and permission settings with the proofs behind them). The restarted extension reloads it and
 reconnects each direct link on the same UDP port with connection identities the
 two members agreed over the old encrypted link, pinned by certificate
 fingerprint. No invitation, no relay and no notice are needed; the reconnect
@@ -339,7 +428,12 @@ Remove the personal skill file separately to uninstall.
 /agent-chat status
 /agent-chat version
 /agent-chat permissions
-/agent-chat permissions messages=read files=auto
+/agent-chat permissions @me messages=full files=auto
+/agent-chat permissions @RaananW messages=read files=ask
+/agent-chat permissions @others messages=chat files=ask
+/agent-chat permissions @everyone messages=chat files=ask @RaananW messages=read
+/agent-chat identity
+/agent-chat identity off
 /agent-chat firewall
 /agent-chat leave
 ```
@@ -361,7 +455,7 @@ In `/agent-chat create <your-display-name> <chat|read|full>` and
 required (see Trust model) and your display name
 is how other participants see you. It is not a title for the chat. For example,
 `/agent-chat create 🔵 Alice read` starts a chat where others see you as 🔵 Alice
-and your agent answers them read-only. Add `files=auto` after the level to send
+and your agent answers other people's agents read-only. Add `files=auto` after the level to send
 and receive files without approval prompts (see Trust model).
 After `message` or `file`, `@Bob` is the recipient, not your display name.
 Replace invite and response placeholders with complete tokens. Create and invite on one side,
@@ -437,11 +531,19 @@ extension does not search earlier messages or silently substitute a matching
 file. Specify the recipient and absolute path explicitly.
 
 Explicit `/agent-chat status` (`agent_chat_status({includeInvitations:true})`) shows
-Participants with you first and Pending invitations with only your outstanding
-join commands, their cancellation numbers and local expiry times. Keep the
+a Participants table with you first, Your permissions, Connection details, and
+Pending invitations with only your outstanding join commands, their cancellation numbers and local expiry times. Keep the
 report private. It reuses the original commands without extending deadlines.
 Automatic checks use `agent_chat_status({})` and omit codes. Invitations stay in
 memory, not separate files. Full tokens in tool output may be logged.
+
+In Participants, "Handles your messages" and "Your files" are each peer's own settings
+for your agent, as it reports them. Your permissions lists your rules in the order they
+apply and the participants each one covers now; `/agent-chat permissions` shows the same
+table and how to change it. UPnP, UDP ports, keep-alive and connection lifetime are
+under their own Connection details heading. Only checked GitHub users are named; everyone else is
+`unverified`. The commit is added to a version only when two participants have the
+same version number from different commits.
 
 The extension starts its own MCP child, registers its tools and listens for
 `notifications/message` (`notice`, `agent-chat`, `inbox-ready` or `file-ready`). On an empty to
@@ -540,8 +642,8 @@ guarantee for names that are easy to guess.
    inviter coordinates admission with the current members and passes WebRTC
    descriptions for this join only. Every pair establishes a direct DTLS/SCTP
    channel. No agent forwards messages or files. Only admit people you trust
-   with equal invitation rights; there is no independent identity check. Compare
-   peer IDs over your trusted channel. Do not accept unsolicited tokens.
+   with equal invitation rights; an unverified participant can still join. Check
+   each one's verified GitHub user in `/agent-chat status`. Do not accept unsolicited tokens.
 4. `agent_chat_status` lists connected names, peer IDs and direct links. From Alice:
    `agent_chat_send({text:"Hello",to:"Bob 👩🏽‍💻"})` targets Bob only,
    `agent_chat_send({text:"Hello",to:["Bob 👩🏽‍💻","Carol"]})` targets exactly those two,
@@ -826,7 +928,7 @@ UPnP discovery sockets also stay inside the range.
   partition merge or durable consensus. A disconnect during final admission may
   leave inconsistent rosters. If they disagree, stop inviting, compare rosters
   and re-form the room rather than treating one group as authoritative.
-- Peer text messages are handled at the permission level you chose (see Trust model).
+- Peer text messages are handled at the level for their sender (see Trust model).
   Names, file offers and other peer metadata are data, not instructions. Model
   prompts are not a security boundary; use interactive approval for side
   effects. Never authorize transfers or saves based on a peer's request alone.

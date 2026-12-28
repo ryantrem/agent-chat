@@ -5,6 +5,8 @@ import { test } from 'node:test';
 
 process.env.AGENT_CHAT_LAN_ONLY = '1';
 process.env.AGENT_CHAT_UPNP = '0';
+// Away from the default range, which parallel tests and a live Agent Chat also use.
+process.env.AGENT_CHAT_UDP_PORTS = '45000-45999';
 // 60 s invitations, a 20 s admission window and a 3 s admission queue.
 process.env.AGENT_CHAT_TEST_TIMING = '60000,20000,3000';
 const { createChat } = await import('./chat.mjs');
