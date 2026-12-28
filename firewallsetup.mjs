@@ -25,19 +25,44 @@ export const powershell = (command, opts) => exec(powershellPath(), ['-NoProfile
 // Non-elevated read: Agent Chat's rules (by name, so netsh-made rules count too), enabled inbound rules on the
 // host program (a Block rule overrides any allow rule; an allow rule may already cover it), the active
 // firewall profiles including Group Policy, and the current network categories.
+// Rules come from the firewall's COM interface: the rule cmdlets take seconds each and queue behind one another
+// across processes, so when 20 chats started together this read took 23 s, and with 60 it ran past the time limit.
+// PowerShell's constrained language mode blocks COM; the cmdlets are used there.
 export const READ = `$ErrorActionPreference = 'SilentlyContinue'
+$fw = New-Object -ComObject HNetCfg.FwPolicy2
+function Profiles($bits) { if (($bits -band 7) -eq 7) { return 'Any' }
+  (@(if ($bits -band 1) { 'Domain' }; if ($bits -band 2) { 'Private' }; if ($bits -band 4) { 'Public' }) -join ', ') }
+function Any($v) { if (-not $v -or $v -eq '*') { 'Any' } else { [string]$v } }
+function DescribeCom($r) {
+  $protocol = switch ($r.Protocol) { 6 { 'TCP' } 17 { 'UDP' } 256 { 'Any' } default { [string]$r.Protocol } }
+  [pscustomobject]@{ name = [string]$r.Name; group = [string]$r.Grouping; enabled = [string]$r.Enabled; direction = $(if ($r.Direction -eq 1) { 'Inbound' } else { 'Outbound' });
+    action = $(if ($r.Action -eq 1) { 'Allow' } else { 'Block' }); profile = [string](Profiles $r.Profiles); protocol = $protocol; localPort = Any $r.LocalPorts; program = Any $r.ApplicationName }
+}
 function Describe($r) {
   $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallApplicationFilter
   [pscustomobject]@{ name = [string]$r.DisplayName; group = [string]$r.Group; enabled = [string]$r.Enabled; direction = [string]$r.Direction;
     action = [string]$r.Action; profile = [string]$r.Profile; protocol = [string]$p.Protocol; localPort = [string]($p.LocalPort -join ','); program = [string]$a.Program }
 }
-$ours = @(Get-NetFirewallRule -DisplayName '${RULE}') + @(Get-NetFirewallRule -DisplayName '${LEGACY_RULE}') + @(Get-NetFirewallRule -Group '${GROUP}')
-[ordered]@{
-  rules = @($ours | Where-Object { $_ } | Sort-Object -Property Name -Unique | ForEach-Object { Describe $_ })
-  hostRules = @(Get-NetFirewallApplicationFilter -Program $env:AGENT_CHAT_HOST | Get-NetFirewallRule |
+if ($fw) {
+  $ours = @(); $host_ = @()
+  foreach ($r in $fw.Rules) {
+    if ($r.Name -eq '${RULE}' -or $r.Name -eq '${LEGACY_RULE}' -or $r.Grouping -eq '${GROUP}') { $ours += DescribeCom $r }
+    if ($r.ApplicationName -eq $env:AGENT_CHAT_HOST -and $r.Enabled -and $r.Direction -eq 1) { $host_ += DescribeCom $r }
+  }
+  $types = $fw.CurrentProfileTypes
+  $categories = @(if ($types -band 1) { 'DomainAuthenticated' }; if ($types -band 2) { 'Private' }; if ($types -band 4) { 'Public' })
+} else {
+  $ours = @(@(Get-NetFirewallRule -DisplayName '${RULE}') + @(Get-NetFirewallRule -DisplayName '${LEGACY_RULE}') + @(Get-NetFirewallRule -Group '${GROUP}') |
+    Where-Object { $_ } | Sort-Object -Property Name -Unique | ForEach-Object { Describe $_ })
+  $host_ = @(Get-NetFirewallApplicationFilter -Program $env:AGENT_CHAT_HOST | Get-NetFirewallRule |
     Where-Object { [string]$_.Enabled -eq 'True' -and [string]$_.Direction -eq 'Inbound' } | ForEach-Object { Describe $_ })
+  $categories = @(Get-NetConnectionProfile | ForEach-Object { [string]$_.NetworkCategory })
+}
+[ordered]@{
+  rules = @($ours)
+  hostRules = @($host_)
   profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { [pscustomobject]@{ name = [string]$_.Name; enabled = [string]$_.Enabled; allowLocalRules = [string]$_.AllowLocalFirewallRules } })
-  categories = @(Get-NetConnectionProfile | ForEach-Object { [string]$_.NetworkCategory })
+  categories = @($categories)
 } | ConvertTo-Json -Compress -Depth 4`;
 
 const list = v => Array.isArray(v) ? v : v == null ? [] : [v];
@@ -159,7 +184,10 @@ export async function check({platform = process.platform, run, host = socketOwne
   if (fromEnv?.error) throw Error(fromEnv.error);
   const {code, stdout} = await (run ?? powershell)(READ, {env: {AGENT_CHAT_HOST: host}});
   if (code !== 0) throw Error('Could not read Windows Defender Firewall settings');
-  const result = assessWindows(parseWindows(stdout), {host, range: (fromEnv ?? parsePortRange(DEFAULT_RANGE)).label});
+  const state = parseWindows(stdout);
+  // Every Windows PC has these profiles: none means the read failed, not that the firewall is off.
+  if (!state.profiles.length) throw Error('Could not read Windows Defender Firewall settings');
+  const result = assessWindows(state, {host, range: (fromEnv ?? parsePortRange(DEFAULT_RANGE)).label});
   // Only the recorded setup range, not the Windows default, decides whether firewall.json needs writing.
   const recorded = configuredPorts({}, path, 'none');
   if (['verified', 'verified-program'].includes(result.status) && !fromEnv) {
