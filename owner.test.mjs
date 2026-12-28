@@ -21,10 +21,10 @@ test('independent owner retains direct identity and unread events after adapter 
   const env = {...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'};
   const clients = [];
   let owner, stopped;
-  async function connect(transport) {
+  async function connect(transport, options) {
     const client = new Client({name: 'Agent Chat lifecycle test', version: '1'});
     clients.push(client);
-    await client.connect(transport, {timeout: 5000});
+    await client.connect(transport, options);
     return client;
   }
   async function call(client, action, args = {}) {
@@ -57,8 +57,10 @@ test('independent owner retains direct identity and unread events after adapter 
     assert.equal(challenge.length, 32);
     unauthenticated.write(Buffer.alloc(32));
     await closed;
-    const adapter = await connect(await connectOwner(root));
-    await assert.rejects(async () => connect(await connectOwner(root)), /Could not attach/);
+    // As in extension.mjs: the owner is already running, so attaching is quick. Starting a process has no such limit.
+    const attaching = {timeout: 5000};
+    const adapter = await connect(await connectOwner(root), attaching);
+    await assert.rejects(async () => connect(await connectOwner(root), attaching), /Could not attach/);
     const peer = await connect(new StdioClientTransport({command: process.execPath, args: [server], env}));
     await call(adapter, 'create', {name: 'Owner', permission: 'full'});
     const {offer} = await call(adapter, 'invite');
@@ -73,7 +75,7 @@ test('independent owner retains direct identity and unread events after adapter 
     for (const text of ['one', 'two', 'three']) await call(peer, 'send', {text});
     await until(async () => (await call(peer, 'status')).peers.some(p => p.peer === me && p.member && p.direct));
     assert.deepEqual((await call(peer, 'read')).events, []);
-    const replacement = await connect(await connectOwner(root));
+    const replacement = await connect(await connectOwner(root), attaching);
     const restored = await call(replacement, 'status');
     assert.equal(restored.me, me);
     assert.equal(restored.room, room);
