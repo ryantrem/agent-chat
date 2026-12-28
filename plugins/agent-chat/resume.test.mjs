@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -104,6 +104,22 @@ export async function joinSession({tools, hooks}) {
   };
 }`;
 
+// Every test starts the extension through this, so invitations are copied to a file in the test's home, never
+// to the user's clipboard.
+const clipboardFile = env => join(env.HOME, 'clipboard.txt');
+const startExtension = (code, env, stdio = ['pipe', 'pipe', 'inherit']) =>
+  spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, AGENT_CHAT_TEST_CLIPBOARD: clipboardFile(env)}, stdio});
+const copied = async env => (await readFile(clipboardFile(env), 'utf8').catch(() => '')).split('\n').filter(Boolean).map(l => JSON.parse(l));
+
+test('every test starts the extension through startExtension, so none can reach the clipboard', async () => {
+  const dir = fileURLToPath(new URL('.', import.meta.url));
+  const spawns = [];
+  for (const file of (await readdir(dir)).filter(f => f.endsWith('.test.mjs')))
+    for (const line of (await readFile(join(dir, file), 'utf8')).split('\n'))
+      if (/spawn|fork|exec/.test(line) && /extension\.mjs/.test(line) && !line.trim().startsWith('assert')) spawns.push(`${file}: ${line.trim()}`);
+  assert.deepEqual(spawns, ["resume.test.mjs: spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, AGENT_CHAT_TEST_CLIPBOARD: clipboardFile(env)}, stdio});"]);
+});
+
 async function bundle(dir) {
   const sdk = {name: 'fake-sdk', setup(b) {
     b.onResolve({filter: /^@microsoft\/copilot-sdk\/extension$/}, () => ({path: 'sdk', namespace: 'fake'}));
@@ -120,7 +136,7 @@ test('status shows this chat’s current session name, or none when Copilot has 
   try {
     await bundle(home);
     const start = FAKE_TITLE => {
-      const child = spawn(process.execPath, [join(home, 'extension.mjs')], {env: {...process.env, HOME: home, USERPROFILE: home, FAKE_TITLE, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'}, stdio: ['pipe', 'pipe', 'inherit']});
+      const child = startExtension(home, {...process.env, HOME: home, USERPROFILE: home, FAKE_TITLE, AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0'});
       children.push(child);
       const lines = createInterface({input: child.stdout});
       const say = value => child.stdin.write(JSON.stringify(value) + '\n');
@@ -155,7 +171,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     const code = join(home, 'bundle');
     await bundle(code);
     function start(extra = {}) {
-      const child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, ...extra}, stdio: ['pipe', 'pipe', 'inherit']});
+      const child = startExtension(code, {...env, ...extra});
       running.add(child);
       child.once('exit', () => running.delete(child));
       const sends = [], pending = new Map();
@@ -291,7 +307,7 @@ test('the adapter starts its server without node on PATH', {timeout: 60000}, asy
     await mkdir(empty);
     const code = join(home, 'bundle');
     await bundle(code);
-    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env, stdio: ['pipe', 'pipe', 'inherit']});
+    child = startExtension(code, env);
     const replies = new Map();
     createInterface({input: child.stdout}).on('line', line => {
       const value = JSON.parse(line);
@@ -316,7 +332,6 @@ test('the adapter starts its server without node on PATH', {timeout: 60000}, asy
 // Reproduces the reported 3-way timeline: Guest A's join is drained, then a message round trip. Guest B is
 // admitted, leaving its join event unread. Then the host broadcasts and both guests reply at once. Each stage
 // is checked separately: reply sent, received into the host inbox, desktop wake, drain.
-// Windows only: invite copies to the clipboard, which this test disables by pointing SystemRoot elsewhere.
 async function threeWay({hangJoinWake, hold}) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'agent-chat-3way-')));
   const id = '0bb00000-0000-4000-8000-000000000004';
@@ -332,7 +347,7 @@ async function threeWay({hangJoinWake, hold}) {
     await mkdir(root, {recursive: true});
     const code = join(home, 'bundle');
     await bundle(code);
-    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'inherit']});
+    child = startExtension(code, env);
     const sends = [], hung = [], replies = new Map();
     let next = 0;
     createInterface({input: child.stdout}).on('line', line => {
@@ -447,7 +462,7 @@ test('a held wake send still counts after leave and rejoin', win, async () => {
     await mkdir(root, {recursive: true});
     const code = join(home, 'bundle');
     await bundle(code);
-    child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'inherit']});
+    child = startExtension(code, env);
     const sends = [], hung = [], replies = new Map();
     let next = 0;
     createInterface({input: child.stdout}).on('line', line => {
@@ -516,7 +531,7 @@ async function harness(t, prefix, n, extraEnv = {}) {
   await mkdir(root, {recursive: true});
   const code = join(home, 'bundle');
   await bundle(code);
-  const child = spawn(process.execPath, [join(code, 'extension.mjs')], {env: {...env, SystemRoot: join(home, 'no-windows')}, stdio: ['pipe', 'pipe', 'pipe']});
+  const child = startExtension(code, env, ['pipe', 'pipe', 'pipe']);
   const seen = {defs: [], send: [], queuedSend: [], stuckSend: [], blocked: [], sendHung: []}, log = [], replies = new Map(), guests = [];
   createInterface({input: child.stdout}).on('line', line => {
     const value = JSON.parse(line);
@@ -559,13 +574,17 @@ async function harness(t, prefix, n, extraEnv = {}) {
     return call;
   };
   const total = () => Object.entries(seen).reduce((sum, [kind, list]) => kind === 'defs' ? sum : sum + list.length, 0);
-  return {seen, log, control, host, raw, until, guest, total};
+  return {seen, log, control, host, raw, until, guest, total, env};
 }
 
 test('status keeps connection details in their own section, after every pending invitation', win, async t => {
   const h = await harness(t, 'sections', 6);
   await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
-  const commands = [(await h.host('agent_chat_invite')).command, (await h.host('agent_chat_invite')).command];
+  const invites = [await h.host('agent_chat_invite'), await h.host('agent_chat_invite')];
+  const commands = invites.map(i => i.command);
+  // Each invitation reports copied, and went to the test's file rather than the clipboard.
+  assert.deepEqual(invites.map(i => i.copied), [true, true]);
+  assert.deepEqual(await copied(h.env), commands);
   const {statusMarkdown} = await h.host('agent_chat_status', {includeInvitations: true});
   t.diagnostic(statusMarkdown.replace(/p3s\.\S+/g, 'p3s.<code>'));
   const sections = statusMarkdown.split(/^### /m).slice(1);

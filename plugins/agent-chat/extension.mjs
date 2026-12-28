@@ -4,7 +4,7 @@ import { ElicitRequestSchema, ListRootsRequestSchema, LoggingMessageNotification
 import { WorkerClientTransport } from './worker-transport.mjs';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
-import { watch } from 'node:fs';
+import { appendFileSync, watch } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { connectOwner } from './owner-ipc.mjs';
@@ -13,6 +13,15 @@ import { VERSION } from './version.mjs';
 import { beginLostNotice, claimLostMembership, clearLost, clearMembership, endLostNotice, lostNotice, noticeLockName, readLost, recordMembership } from './membership.mjs';
 
 async function copyCommand(command) {
+  // Tests never touch the user's clipboard: they get copies in this file, and a test without it copies nothing.
+  if (process.env.AGENT_CHAT_TEST_CLIPBOARD) {
+    appendFileSync(process.env.AGENT_CHAT_TEST_CLIPBOARD, JSON.stringify(command) + '\n');
+    return true;
+  }
+  if (process.env.NODE_TEST_CONTEXT) {
+    process.stderr.write('Agent Chat: a test tried to copy to the clipboard without AGENT_CHAT_TEST_CLIPBOARD\n');
+    return false;
+  }
   let executable, args = [];
   if (process.platform === 'win32') {
     executable = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
