@@ -77,8 +77,14 @@ test('an unadmitted join reports failure, is not membership and can be retried w
     // Both sides get the Participants and Your permissions tables of /agent-chat status, without the pending
     // invitation the host still has or connection details, then the message examples.
     const sections = text => text.split('\n\n').filter(p => p.startsWith('### ')).map(p => p.split('\n')[0]);
+    // The inviter checks status after accept, as the skill says: that check gets the tables, once.
     let hostNotice;
-    await until(async () => (hostNotice = (await call(host, 'read')).nextStep ?? '').startsWith('💬 Guest joined the chat.'), 'inviter join notice');
+    await until(async () => (hostNotice = (await call(host, 'status')).nextStep ?? '').startsWith('💬 Guest joined the chat.'), 'inviter join notice');
+    assert.ok(!(await call(host, 'status')).nextStep?.includes('joined the chat'), 'Status announces the join once');
+    // The read wake for the same join does not announce it again.
+    const wakeSteps = [];
+    await until(async () => (wakeSteps.push((await call(host, 'read')).nextStep), host.events.some(e => e.status === 'direct connection open' && e.joined === 'Guest')), 'inviter direct connection event');
+    assert.ok(!wakeSteps.some(step => step?.includes('joined the chat')), JSON.stringify(wakeSteps));
     assert.deepEqual(sections(hostNotice), ['### Participants (2)', '### Your permissions'], hostNotice);
     assert.match(hostNotice, /\n\| \*\*Host\*\* \(you\) \|[^\n]*\n\| \*\*Guest\*\* \| unverified \| - \| - \| full \| ask \|/, hostNotice);
     assert.match(hostNotice, /\n\| @others \| full \| ask \| Guest \|\n\nSend a message:\n`\/agent-chat message @"Guest" Hello`/, hostNotice);
