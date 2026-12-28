@@ -9,7 +9,7 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 import { dropReflexive, mapReflexive, upnpStatus } from './upnp.mjs';
 import { rawReport, watchRawSockets } from './rawrx.mjs';
-import { PORTS_ENV, configuredPorts, randomizeStart, serialize } from './udpports.mjs';
+import { PORTS_ENV, claimRandom, configuredPorts, serialize } from './udpports.mjs';
 import { transfers } from './transfers.mjs';
 import { LOGIN_EXPECTED } from './permissionsyntax.mjs';
 import { sameLogin, validLogin, validStatement, noIdentity } from './identity.mjs';
@@ -737,7 +737,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       iceUseTcp: false,
       certificates: [certificate],
       iceGatheringCompletion: 'blocking',
-      // werift reads this array when it gathers, so randomizeStart can pick the first port under the lock.
+      // werift reads this array when it gathers, so claimRandom can pick the port under the lock.
       ...(icePorts && {icePortRange: icePorts}),
       // The answerer must still accept incoming checks after its own early checks exhaust.
       iceIncomingCheckTimeout: (lifetime + queueWindow + negotiation) / 1000,
@@ -760,13 +760,16 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       const gather = task => (icePorts ? gatherInRange : run => run())(async () => {
         check(links.has(l), 'Negotiation cancelled');
         if (l.timer === connectTimer) { clearTimeout(l.timer); l.timer = expire(); }
-        if (icePorts) await randomizeStart(icePorts, udpPorts.range);
+        const release = icePorts && await claimRandom(icePorts, udpPorts.range);
         let limit;
         try {
           return await Promise.race([task(), new Promise((_, reject) => {
             limit = setTimeout(() => reject(Error('ICE gathering timed out')), gatherLimit);
           })]);
-        } finally { clearTimeout(limit); }
+        } finally {
+          clearTimeout(limit);
+          await release?.();
+        }
       });
       if (offer === undefined) {
         bind(l, pc.createDataChannel('agent-chat-v3'));
@@ -798,12 +801,11 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       return sdp;
     })().catch(e => {
       close(l, 'Direct negotiation failed');
-      // werift gathers no candidates, without an error, when every port in the range is taken.
-      if (udpPorts?.range && /No direct candidates|port not found|EADDRINUSE/i.test(e?.message ?? ''))
+      if (udpPorts?.range && /port not found/i.test(e?.message ?? ''))
         throw Error(udpPorts.source === PORTS_ENV
           ? `No free UDP port in ${PORTS_ENV}=${udpPorts.label}. Leave other chats, or widen the range, then retry.`
-          : `No free UDP port in Agent Chat's firewall port range ${udpPorts.label}. Leave other chats, then retry.`);
-      throw Error('Direct negotiation failed; check /agent-chat status');
+          : `No free UDP port in Agent Chat's firewall port range ${udpPorts.label}. Leave other chats, then retry.`, {cause: e});
+      throw Error('Direct negotiation failed; check /agent-chat status', {cause: e});
     });
     return l;
   }

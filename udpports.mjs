@@ -1,6 +1,6 @@
 import dgram from 'node:dgram';
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { dataRoot } from './datadir.mjs';
 
@@ -49,51 +49,84 @@ export function parsePortRange(value) {
   return {range: [min, max], label: `${min}-${max}`};
 }
 
-const attempt = (create, address, port) => new Promise(resolve => {
-  const socket = create();
-  const fail = () => { try { socket.close(); } catch {} resolve(undefined); };
+const LOOPBACK = '127.0.0.1', ANY = '0.0.0.0';
+const udp = address => dgram.createSocket(address.includes(':') ? 'udp6' : 'udp4');
+// Resolves to the bound socket, or to the error code.
+const bind = (create, address, port) => new Promise(resolve => {
+  const socket = create(address);
+  const fail = e => { try { socket.close(); } catch {} resolve(e?.code ?? 'EUNKNOWN'); };
   socket.once('error', fail);
   try { socket.bind({address, port}, () => { socket.off('error', fail); resolve(socket); }); }
-  catch { fail(); }
+  catch (e) { fail(e); }
 });
+const close = socket => new Promise(resolve => socket.close(() => resolve()));
+const bound = result => typeof result !== 'string';
+// The addresses ICE binds a socket to, one each.
+const hostAddresses = () => Object.values(networkInterfaces()).flat()
+  .filter(a => a && !a.internal && !/^(169\.254\.|fe80:)/i.test(a.address)).map(a => a.address);
+
+// Every Agent Chat process on this computer holds 127.0.0.1:port while it checks and then binds a port, so two
+// of them cannot both find one free and then collide. ICE never binds the loopback address itself.
+const guard = async port => { const socket = await bind(udp, LOOPBACK, port); return bound(socket) ? socket : undefined; };
+// Windows lets a wildcard socket and a socket bound to one address share a port, so neither shows whether the
+// other holds it: both have to be tried. Elsewhere a wildcard socket already makes the guard fail.
+const wildcardFree = async port => {
+  if (process.platform !== 'win32') return true;
+  const socket = await bind(udp, ANY, port);
+  if (bound(socket)) await close(socket);
+  return bound(socket);
+};
+
+// Claims port if ICE can bind it on every one of addresses. Returns a function that ends the claim, to be called
+// once the ICE sockets are bound, or undefined if the port is taken.
+export async function claimPort(port, addresses = hostAddresses()) {
+  const held = await guard(port);
+  if (!held) return;
+  let free = await wildcardFree(port);
+  for (const address of addresses) {
+    if (!free) break;
+    const socket = await bind(udp, address, port);
+    if (bound(socket)) await close(socket);
+    // An address that just went away says nothing about the port.
+    else if (['EADDRINUSE', 'EACCES'].includes(socket)) free = false;
+  }
+  if (free) return () => close(held);
+  await close(held);
+}
 
 // Binds a new socket from create() to address on a free port in range and returns it.
-// Scans down from the top because werift scans up from the bottom for ICE sockets, so these
-// short-lived helper sockets rarely take a port ICE wants next. Callers hold the gather lock.
+// Scans down from the top; ICE starts at a random port. Callers hold the gather lock.
 export async function bindInRange(create, address, [min, max]) {
   for (let port = max; port >= min; port--) {
-    if (address !== '0.0.0.0') {
-      // Windows lets a specific bind coexist with a wildcard socket and take its traffic: skip
-      // ports any wildcard socket, such as another link's ICE socket, already holds.
-      const probe = await attempt(create, '0.0.0.0', port);
-      if (!probe) continue;
-      await new Promise(r => probe.close(r));
-    }
-    const socket = await attempt(create, address, port);
-    if (socket) return socket;
+    const held = address === LOOPBACK ? undefined : await guard(port);
+    if (!held && address !== LOOPBACK) continue;
+    // Outside Windows a wildcard socket cannot be bound while the guard is.
+    if (held && address === ANY) await close(held);
+    try {
+      if (address !== ANY && !await wildcardFree(port)) continue;
+      const socket = await bind(create, address, port);
+      if (bound(socket)) return socket;
+    } finally { if (held && address !== ANY) await close(held); }
   }
   throw Error(`No free UDP port in ${PORTS_ENV}`);
 }
 
-// Sets ice[0], the first port werift tries for new ICE sockets (it scans up to ice[1]), to the first free
-// port found scanning [min, max] cyclically from a random port, so every port in the range is equally likely
-// and hosts sharing one range behind the same router rarely bind, and get mapped to, the same port. werift
-// scans only upwards, so the wrap happens here; it binds the returned port, even max ([max, max] gathers
-// fine). With no free port it starts at min, and werift reports the full range. Call under the gather lock.
-export async function randomizeStart(ice, [min, max], {random = Math.random, free = port => attempt(() => dgram.createSocket('udp4'), '0.0.0.0', port).then(s => s ? new Promise(r => s.close(() => r(true))) : false)} = {}) {
+// Sets ice, the port range werift reads when it binds ICE sockets, to the first port that can be claimed scanning
+// [min, max] cyclically from a random port, so every port in the range is equally likely and hosts sharing one
+// range behind the same router rarely bind, and get mapped to, the same port. Returns a function that ends the
+// claim, to be called once werift has bound its sockets. Call under the gather lock.
+export async function claimRandom(ice, [min, max], {random = Math.random, claim = claimPort} = {}) {
   const size = max - min + 1;
   const offset = Math.min(size - 1, Math.floor(random() * size));
-  ice[0] = min;
-  ice[1] = max;
   for (let i = 0; i < size; i++) {
     const port = min + (offset + i) % size;
-    if (await free(port)) { ice[0] = port; break; }
+    const release = await claim(port);
+    if (release) { ice[0] = ice[1] = port; return release; }
   }
-  return ice[0];
+  throw Error('port not found');
 }
 
-// Runs gathers one at a time: werift probes a free port before binding it, so concurrent
-// gathers in one range could otherwise pick the same port.
+// Runs gathers one at a time, so gathers in one process do not compete for the same ports.
 export function serialize() {
   let tail = Promise.resolve();
   return task => {

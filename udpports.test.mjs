@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +9,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { writeFile } from 'node:fs/promises';
-import { configuredPorts, outsideRange, parsePortRange, randomizeStart } from './udpports.mjs';
+import { configuredPorts, outsideRange, parsePortRange, claimPort, claimRandom } from './udpports.mjs';
 
 test('the port range is optional and validated', () => {
   assert.equal(parsePortRange(undefined), undefined);
@@ -116,28 +117,38 @@ test('ICE sockets bind inside the range, peers still connect, and exhaustion fai
   }
 });
 
-test('the first ICE port is the first free one from a random point, wrapping around the range', async () => {
-  const ice = [42800, 42863];
-  const all = async () => true;
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: all}), 42832);
-  assert.deepEqual(ice, [42832, 42863]);
-  const taken = new Set([42832, 42833]);
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: async p => !taken.has(p)}), 42834);
-  // Near the top it used to fall back to the bottom of the range, making 42800 about 8 times as likely as
-  // any other port. Now the top ports are used, and a scan past the top wraps to the bottom.
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.99, free: all}), 42863);
-  assert.deepEqual(ice, [42863, 42863]);
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.99, free: async p => p !== 42863}), 42800);
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.95, free: async p => p < 42805}), 42800, 'wraps past the top');
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.95, free: async p => p === 42830}), 42830, 'wraps and keeps scanning');
-  assert.equal(await randomizeStart(ice, [42800, 42863], {random: () => 0.5, free: async () => false}), 42800, 'none free');
-  assert.deepEqual(ice, [42800, 42863]);
+test('the ICE port is the first free one from a random point, wrapping around the range', async () => {
+  const range = [42800, 42863];
+  const pick = async (point, free = () => true) => {
+    const ice = [...range];
+    await claimRandom(ice, range, {random: () => point, claim: async p => free(p) ? () => {} : undefined});
+    assert.equal(ice[0], ice[1], 'werift may only bind the claimed port');
+    return ice[0];
+  };
+  assert.equal(await pick(0.5), 42832);
+  assert.equal(await pick(0.5, p => ![42832, 42833].includes(p)), 42834);
+  assert.equal(await pick(0.99), 42863);
+  assert.equal(await pick(0.99, p => p !== 42863), 42800, 'wraps past the top');
+  assert.equal(await pick(0.95, p => p === 42830), 42830, 'wraps and keeps scanning');
+  await assert.rejects(pick(0.5, () => false), /port not found/);
   // With every port free, each random point maps to its own port: every port is equally likely.
-  const counts = new Map();
-  for (let k = 0; k < 64; k++) {
-    const port = await randomizeStart(ice, [42800, 42863], {random: () => (k + 0.5) / 64, free: all});
-    counts.set(port, (counts.get(port) ?? 0) + 1);
+  const ports = new Set();
+  for (let k = 0; k < 64; k++) ports.add(await pick((k + 0.5) / 64));
+  assert.equal(ports.size, 64);
+});
+
+test('a port is claimed by one process at a time, and not while any address of this computer uses it', async () => {
+  const address = Object.values(networkInterfaces()).flat().find(a => a.family === 'IPv4' && !a.internal)?.address;
+  const open = at => new Promise((resolve, reject) => { const s = dgram.createSocket('udp4'); s.once('error', reject); s.bind({address: at, port: 0}, () => resolve(s)); });
+  const shut = s => new Promise(r => s.close(r));
+  // Windows lets 0.0.0.0 be bound while a single address holds the port, which used to make it look free.
+  for (const at of ['0.0.0.0', ...(address ? [address] : [])]) {
+    const socket = await open(at), {port} = socket.address();
+    assert.equal(await claimPort(port), undefined, at);
+    await shut(socket);
+    const release = await claimPort(port);
+    assert.ok(release, `${at} is free again`);
+    assert.equal(await claimPort(port), undefined, 'already claimed');
+    await release();
   }
-  assert.equal(counts.size, 64);
-  assert.ok([...counts.values()].every(n => n === 1));
 });
