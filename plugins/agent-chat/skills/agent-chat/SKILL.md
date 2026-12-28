@@ -150,8 +150,8 @@ remains on the clipboard. Never use a separate clipboard tool.
   and the intended peer has `member:true` and a direct link. Do not poll.
   Use `/agent-chat status` as the next step while pending. If `connecting`
   matches a directly connected member's peer ID, `nextStep` starts
-  “💬 <participant> joined the chat.” and has the Participants and Your
-  permissions tables, as in `/agent-chat status`, then the message and file
+  “💬 <participant> joined the chat.” and has a one-row Participants table
+  for the new member, the rule that covers them, then the message and file
   examples. Show it verbatim once; do not repeat an announcement already shown.
   Tell the user to replace the example path and confirm the send. Never choose
   a different connected member. If admission failed, report it instead.

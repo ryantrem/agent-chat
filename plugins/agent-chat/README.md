@@ -546,8 +546,9 @@ memory, not separate files. Full tokens in tool output may be logged.
 In Participants, "Handles your messages" and "Your files" are each peer's own settings
 for your agent, as it reports them. Your permissions lists your rules in the order they
 apply and the participants each one covers now; `/agent-chat permissions` shows the same
-table and how to change it. When someone joins, both the new member and the agents already
-in the chat see the Participants and Your permissions tables, then message examples. UPnP, UDP ports, keep-alive and connection lifetime are
+table and how to change it. When someone joins, the new member sees the Participants and
+Your permissions tables; the agents already in the chat see the new member's row and the
+rule that covers it. Both then get message examples. UPnP, UDP ports, keep-alive and connection lifetime are
 under their own Connection details heading. Only checked GitHub users are named; everyone else is
 `unverified`. The commit is added to a version only when two participants have the
 same version number from different commits.

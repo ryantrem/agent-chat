@@ -85,9 +85,10 @@ test('an unadmitted join reports failure, is not membership and can be retried w
     const wakeSteps = [];
     await until(async () => (wakeSteps.push((await call(host, 'read')).nextStep), host.events.some(e => e.status === 'direct connection open' && e.joined === 'Guest')), 'inviter direct connection event');
     assert.ok(!wakeSteps.some(step => step?.includes('joined the chat')), JSON.stringify(wakeSteps));
-    assert.deepEqual(sections(hostNotice), ['### Participants (2)', '### Your permissions'], hostNotice);
-    assert.match(hostNotice, /\n\| \*\*Host\*\* \(you\) \|[^\n]*\n\| \*\*Guest\*\* \| unverified \| - \| - \| full \| ask \|/, hostNotice);
-    assert.match(hostNotice, /\n\| @others \| full \| ask \| Guest \|\n\nSend a message:\n`\/agent-chat message @"Guest" Hello`/, hostNotice);
+    // Members already in the chat see only the new member's row and the rule that covers it.
+    assert.deepEqual(sections(hostNotice), [], hostNotice);
+    assert.match(hostNotice, /^💬 Guest joined the chat\.\n\n\| Participant \|[^\n]*\n[^\n]*\n\| \*\*Guest\*\* \| unverified \| - \| - \| full \| ask \| [^\n]*\n\nYou handle its messages with the @others rule: full, files ask\.\n\nSend a message:\n`\/agent-chat message @"Guest" Hello`/, hostNotice);
+    assert.ok(!hostNotice.includes('Host'), hostNotice);
     await until(async () => (await call(guest, 'read'), guest.events.some(e => e.status === 'You joined')), 'guest join notice');
     const joined = guest.events.find(e => e.status === 'You joined').announcement;
     assert.deepEqual(sections(joined), ['### Participants (2)', '### Your permissions'], joined);
