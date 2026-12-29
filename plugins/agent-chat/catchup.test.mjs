@@ -85,3 +85,81 @@ test('the same name admitted in both halves of a split room is told apart the sa
     await Promise.allSettled(chats.map(x => x.leave()));
   }
 });
+
+test('a participant renames itself; a name in use or invalid is refused, and the old name is free again', {timeout: 120000}, async () => {
+  let chats = [];
+  try {
+    chats = await room(['A', 'B', 'C']);
+    const [a, b, c] = chats;
+    await Promise.all(chats.map(x => x.read({})));
+    await assert.rejects(a.rename({name: 'B'}), /in use by a connected participant/);
+    await assert.rejects(a.rename({name: '-bad'}), /Use a display name/);
+    await assert.rejects(a.rename({name: 'A'}), /already A/);
+    const done = await a.rename({name: 'Zed'});
+    assert.deepEqual([done.name, done.previous], ['Zed', 'A']);
+    await until(() => sees(b, 'Zed', 'direct') && sees(c, 'Zed', 'direct'), 'everyone sees the new name');
+    for (const x of [b, c]) {
+      await until(() => x.status().unread, 'told');
+      assert.ok((await x.read({})).events.some(e => e.status === 'Display name changed' && e.announcement === '💬 A is now Zed'));
+    }
+    await b.send({to: '@Zed', text: 'hi Zed'});
+    await until(() => a.status().unread, 'message to the new name');
+    assert.ok((await a.read({})).events.some(e => e.text === 'hi Zed'));
+    // Nobody holds A any more, so another participant may take it.
+    await c.rename({name: 'A'});
+    await until(() => sees(a, 'A', 'direct') && sees(b, 'A', 'direct'), 'C is now A');
+  } finally {
+    await Promise.allSettled(chats.map(x => x.leave()));
+  }
+});
+
+test('a member away during a rename sees the new name once back, and a newcomer sees it from the start', {timeout: 150000}, async () => {
+  const net = cutter();
+  let chats = [];
+  try {
+    chats = await room(['A', 'B', 'C']);
+    const [a, b, c] = chats;
+    net.cut([[a, 'A', c, 'C']]);
+    await until(() => sees(a, 'C', 'reconnecting') && sees(c, 'A', 'reconnecting'), 'C is away from A', 30000);
+    await Promise.all(chats.map(x => x.read({})));
+    // A reconnecting member still holds its name.
+    await assert.rejects(a.rename({name: 'C'}), /in use by a connected participant/);
+    await a.rename({name: 'Zed'});
+    await until(() => sees(b, 'Zed', 'direct'), 'B sees the new name');
+    const d = await admit(b, 'D');
+    chats.push(d);
+    await until(() => sees(d, 'Zed', 'direct'), 'D sees the new name');
+    assert.ok(!d.status().peers.some(p => p.name === 'A'));
+    net.restore();
+    await until(() => sees(c, 'Zed', 'direct') && sees(a, 'C', 'direct'), 'C is back and sees the new name', 60000);
+    await until(() => c.status().unread, 'C is told');
+    assert.ok((await c.read({})).events.some(e => e.status === 'Display name changed' && e.announcement === '💬 A is now Zed'));
+  } finally {
+    net.undo();
+    await Promise.allSettled(chats.map(x => x.leave()));
+  }
+});
+
+test('two members that take the same new name while apart are both told apart, the same way everywhere', {timeout: 150000}, async () => {
+  const net = cutter();
+  let chats = [];
+  try {
+    chats = await room(['A', 'B', 'C']);
+    const [a, b, c] = chats;
+    net.cut([[a, 'A', c, 'C']]);
+    await until(() => sees(a, 'C', 'reconnecting') && sees(c, 'A', 'reconnecting'), 'A and C apart', 30000);
+    await Promise.all([a.rename({name: 'Zed'}), c.rename({name: 'Zed'})]);
+    net.restore();
+    const expected = Object.fromEntries([a, c].map(x => x.status().me).map(id => [id, `Zed-${id.slice(0, 4)}`]));
+    const agreed = () => chats.every(x => {
+      const s = x.status();
+      return (!expected[s.me] || s.name === expected[s.me]) &&
+        Object.entries(expected).every(([id, n]) => id === s.me || s.peers.some(p => p.peer === id && p.name === n && p.direct && !p.reconnecting));
+    });
+    await until(agreed, 'both suffixed everywhere', 60000);
+    for (const x of [a, c]) assert.ok((await x.read({})).events.some(e => e.status === 'Display name changed'), 'each is told');
+  } finally {
+    net.undo();
+    await Promise.allSettled(chats.map(x => x.leave()));
+  }
+});

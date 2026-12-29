@@ -143,7 +143,7 @@ saved room, including through links to it. Each participant's files setting show
 to its level, so senders know whether a person must approve. Like the messages
 level, only you can change it, it is kept if Copilot restarts the extension, and
 `leave` resets all settings. `/agent-chat permissions` with no arguments shows
-them. Room commands (create, invite, cancel, join, accept, keep-alive,
+them. Room commands (create, invite, cancel, join, accept, rename, keep-alive,
 permissions, identity, firewall, leave) always require the local user.
 
 To avoid endless agent loops, agents skip pure acknowledgments and closings. There
@@ -476,6 +476,7 @@ Remove the personal skill file separately to uninstall.
 /agent-chat invite
 /agent-chat join 🟢 Bob <invite>
 /agent-chat accept <response>
+/agent-chat rename 🟣 Alice
 /agent-chat message Hello everyone
 /agent-chat message @Bob Hello
 /agent-chat message @"🟢 Bob" Hello
@@ -517,6 +518,14 @@ is how other participants see you. It is not a title for the chat. For example,
 `/agent-chat create 🔵 Alice` starts a chat where others see you as 🔵 Alice.
 Both start with the default permissions (see Trust model) and say
 "Change who can do what with `/agent-chat permissions`."
+`/agent-chat rename <new-name>` changes your own display name later, with the same
+rules as a join name: it is refused if a connected or reconnecting participant has it.
+The rename is signed with your room certificate and every member applies it, telling
+its user "💬 Old is now New". A member that is away gets it when it reconnects, and a
+newcomer sees the current name. Your old name is then free for anyone, as after a
+leave. If two members take the same new name while the room is split, both get a
+suffix, as for two same-name joins during a split. Only you can rename yourself; a peer
+cannot ask your agent to do it.
 After `message` or `file`, `@Bob` is the recipient, not your display name.
 Replace invite and response placeholders with complete tokens. Create and invite on one side,
 join on the other, then accept on the inviting side. Unquoted `@Bob` matches
