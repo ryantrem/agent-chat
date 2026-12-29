@@ -285,7 +285,22 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   const files = transfers({root, send, event, notify, confirmFile, filename, sessionRoot,
     autoAccept: (l, size) => !owners.get(l.who)?.checking && ruleFor(l).files === 'auto' && size <= AUTO_FILE_LIMIT});
   const myAccount = () => ident.enabled ? ident.account ?? account : undefined;
-  const ownerOf = l => { const w = owners.get(l?.who); return ident.enabled && ident.valid(w?.owner) ? w.owner : undefined; };
+  // A verified owner is checked again once it is over an hour old, so it stays verified in an idle room. The timer
+  // can fire late (for example after the machine sleeps), so any use of an owner past its time starts the check too.
+  const ownerOf = l => {
+    const w = owners.get(l?.who);
+    if (overdue(w) && !w.kick) {
+      w.kick = true;
+      queueMicrotask(() => { if (overdue(w)) verifyOwner(w); w.kick = false; });
+    }
+    return ident.enabled && ident.valid(w?.owner) ? w.owner : undefined;
+  };
+  const overdue = w => !!w?.owner && !!w.statement && ident.enabled && !ident.fresh(w.owner) && !w.checking && (!w.timer || ident.clock() >= w.due);
+  function recheck(w, ms) {
+    clearTimeout(w.timer);
+    w.due = ident.clock() + ms;
+    w.timer = ident.later(() => verifyOwner(w), ms);
+  }
   const isMine = owner => !!owner && myAccount()?.id === owner.id;
   // Most specific first: a named user, then this user's own agents (full unless changed), then everyone else.
   function ruleFor(l) {
@@ -332,7 +347,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     if (s && w.statement?.signature === s.signature && w.statement.login === s.login && w.statement.gist === s.gist) return;
     const before = ownerText(l);
     clearTimeout(w.timer);
-    w.statement = w.owner = w.lookup = w.claimed = w.reason = w.checking = w.timer = w.delay = undefined;
+    w.statement = w.owner = w.lookup = w.claimed = w.reason = w.checking = w.timer = w.due = w.delay = undefined;
     if (validStatement(s)) {
       w.claimed = s.login;
       if (!ident.matches(s, {room, peer: l.peer, fingerprint: liveFingerprint(l.pc)})) w.reason = 'its proof is for another chat or connection';
@@ -348,7 +363,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   function verifyOwner(w, before = linkOf(w) && ownerText(linkOf(w))) {
     const s = w.statement;
     clearTimeout(w.timer);
-    w.timer = undefined;
+    w.timer = w.due = undefined;
     const job = w.checking = ident.verify(s, w.lookup).then(r => {
       if (w.statement !== s || w.checking !== job) return;
       w.checking = undefined;
@@ -357,9 +372,11 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       w.lookup = r.lookup ?? w.lookup;
       if (r.retry) {
         w.delay = Math.min((w.delay ?? 30000) * 2, 3600000);
-        w.timer = setTimeout(() => verifyOwner(w), w.delay);
-        w.timer.unref?.();
-      } else w.delay = undefined;
+        recheck(w, w.delay);
+      } else {
+        w.delay = undefined;
+        if (w.owner) recheck(w, ident.staleIn(w.owner));
+      }
       ownerChanged(w, before);
     });
     return job;
@@ -1153,8 +1170,6 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         if (m.seq <= (l.got ?? 0)) return;
         l.got = m.seq;
       }
-      const w = owners.get(l.who);
-      if (w?.owner && !ident.fresh(w.owner) && !w.checking && !w.timer) verifyOwner(w);
       event({...sender, owner: l.who, text: m.text, ...(m.everyone === true ? {toEveryone: true} : {})});
     } else if (m.kind.startsWith('stream-')) {
       check(l.member && l.streaming);
@@ -1185,6 +1200,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     if (ident.matches(saved.statement, {room, peer: me, fingerprint: fingerprintOf(certificate)})) statement = saved.statement;
     account = saved.account;
     for (const w of Array.isArray(saved.owners) ? saved.owners : []) if (id(w?.key)) owners.set(w.key, {...w, claims: 0});
+    for (const w of owners.values()) if (w.owner && w.statement) recheck(w, ident.staleIn(w.owner));
   }
   // Events as the agent reads them: each message with its sender's owner and the level that applies to it, and
   // join notices with what is known by now, which makes separate notices about the same participants redundant.

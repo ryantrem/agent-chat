@@ -272,6 +272,10 @@ export function createIdentity({dir = join(dataRoot(), 'identity'), store = syst
     },
     valid: owner => !!owner && age(owner) < KEEP,
     fresh: owner => !!owner && age(owner) < FRESH,
+    // How long until a verified owner should be checked again, and the clock and timer used for that.
+    staleIn: owner => Math.max(0, owner.at + FRESH - now()),
+    clock: () => now(),
+    later(fn, ms) { const timer = setTimeout(fn, ms); timer.unref?.(); return timer; },
     // Whether a file is in the identity folder, by its real path or, for a hard link elsewhere, by the file itself.
     owns(realPath, info) {
       let real;

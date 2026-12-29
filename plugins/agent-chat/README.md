@@ -173,7 +173,9 @@ connection. A proof copied into another room or connection is refused.
   They protect the key from other users, not from programs running as you.
 - **Revoking:** `/agent-chat identity revoke` deletes this machine's key and gist. For
   another machine, delete its gist; `/agent-chat identity` lists them. Peers notice
-  within about an hour of a message from it, or 24 hours if GitHub is unreachable.
+  within about an hour, since each verified agent is checked again hourly, even
+  in an idle chat. While GitHub is unreachable, a verified agent stays verified
+  for up to 24 hours after its last check.
   `/agent-chat identity on` makes a new key.
 - **Turning it off:** `/agent-chat identity off` stops proving and checking on this
   machine, so everyone gets your setting for everyone else.

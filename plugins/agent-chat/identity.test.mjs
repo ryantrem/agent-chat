@@ -15,7 +15,7 @@ process.env.AGENT_CHAT_UPNP = '0';
 process.env.AGENT_CHAT_UDP_PORTS ??= '46000-46999';
 process.env.AGENT_CHAT_TEST_RESUME_MS = '30000,4000';
 const { createChat } = await import('./chat.mjs');
-const { createIdentity, KEEP } = await import('./identity.mjs');
+const { createIdentity, FRESH, KEEP } = await import('./identity.mjs');
 const { windowsStore } = await import('./securestore.mjs');
 const { STATE_FILE } = await import('./resume.mjs');
 
@@ -211,6 +211,78 @@ if (process.argv[2] === 'participant') {
   });
 
   // Checks what actually leaves on each channel, not what the receiver shows.
+  // A's clock is fake and its owner timers fire only when the test says, so a day passes in seconds over real links.
+  test('an idle room keeps its verified owners; only GitHub unreachable past a day makes them unverified', {timeout: 120000}, async t => {
+    const gh = temp(t), laptop = machine(gh, 'laptop', 'alice');
+    let clock = Date.now();
+    const timers = [];
+    const pc = machine(gh, 'pc', 'alice', {now: () => clock, fetch: async (...args) => { if (gh.offline) throw Error('offline'); return gh.fetch(...args); }});
+    const a = chatFor(Object.create(pc, {later: {value: (fn, ms) => { const timer = {fn, ms}; timers.push(timer); return timer; }}}));
+    const b = chatFor(laptop);
+    // The timer A set last, which replaces any earlier one.
+    const fire = () => { const timer = timers.at(-1); timers.length = 0; timer?.fn(); };
+    try {
+      a.create({name: 'A', permission: 'chat'});
+      await until(() => a.status().identity.verified, 'A has its proof');
+      await admit(a, b, 'B');
+      const mine = () => peer(a, 'B').owner === '@alice (you), verified' && peer(a, 'B').handling.messages === 'full';
+      await until(mine, 'B verified as mine');
+      const gist = laptop.current.gist, lookups = () => gh.calls().filter(c => c === `GET /gists/${gist}`).length;
+      const checked = async () => { const before = lookups(); fire(); await until(() => lookups() > before, 'B checked again'); };
+      let lastLookup;
+      // 30 idle hours: each hour the timer checks B again with no traffic and no status call.
+      for (let hour = 0; hour < 30; hour++) {
+        assert.ok(timers.length, 'a check is scheduled');
+        clock += FRESH;
+        await checked();
+        lastLookup = clock;
+      }
+      await until(mine, 'B still mine after 30 idle hours');
+      const notices = async () => (await a.read({})).events.filter(e => e.status === 'Identity changed');
+      assert.deepEqual(await notices(), [], 'an unchanged result says nothing');
+
+      // A timer that fires late (a sleeping machine) is covered by the next use of the owner.
+      clock += FRESH + 1000;
+      const before = lookups();
+      a.status();
+      await until(() => lookups() > before, 'status starts the overdue check');
+      lastLookup = clock;
+      await until(mine, 'B still mine after the late check');
+
+      // GitHub unreachable: B stays verified for a day from the last lookup, then drops to @others.
+      gh.offline = true;
+      clock = lastLookup + KEEP - 60000;
+      fire();
+      await sleep(200);
+      assert.ok(mine(), 'still verified just under a day');
+      clock = lastLookup + KEEP + 60000;
+      fire();
+      await until(() => /^unverified \(claims @alice/.test(peer(a, 'B').owner) && peer(a, 'B').handling.messages === 'chat', 'B unverified past a day');
+
+      // GitHub back: the retry timer verifies B again.
+      gh.offline = false;
+      await checked();
+      await until(mine, 'B mine again once GitHub answers');
+      await notices();
+
+      // A revoked key is caught by the next hourly check, and said once.
+      await laptop.revoke();
+      clock += FRESH;
+      await checked();
+      await until(() => /revoked/.test(peer(a, 'B').owner) && peer(a, 'B').handling.messages === 'chat', 'B unverified once revoked');
+      assert.deepEqual((await notices()).map(e => e.announcement.split('.')[0]), ['💬 B is unverified (claims @alice; its key is not on GitHub or was revoked)']);
+
+      // Once B leaves, its check stops.
+      await b.leave();
+      await until(async () => (await a.read({})).events.some(e => e.status === 'Member left'), 'B left');
+      clock += KEEP;
+      const after = lookups();
+      fire();
+      await sleep(500);
+      assert.equal(lookups(), after, 'no check for a participant who left');
+    } finally { await Promise.allSettled([a.leave(), b.leave()]); }
+  });
+
   test('session and machine names are sent only to this user’s own verified agents', {timeout: 120000}, async t => {
     const gh = temp(t), sent = new Map(), original = RTCDataChannel.prototype.send;
     RTCDataChannel.prototype.send = function (data) {
