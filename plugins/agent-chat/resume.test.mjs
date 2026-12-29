@@ -241,7 +241,8 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     const later = start();
     await sleep(200);
     await killed.kill();
-    await sleep(11500);
+    // Taken over once the killed holder is noticed, not after the waiting instance's 10 s timeout.
+    for (const end = Date.now() + 12000; !later.sends.length && Date.now() < end;) await sleep(100);
     assert.equal(later.sends.length, 1, 'a later instance reports the loss after the deliverer is killed');
     const again = start();
     await settle();

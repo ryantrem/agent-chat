@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { beginLostNotice, claimLostMembership, clearLost, clearMembership, endLostNotice, lostNotice, readLost, recordMembership } from './membership.mjs';
+import { beginLostNotice, claimLostMembership, clearLost, clearMembership, endLostNotice, lostNotice, noticeHolderGone, readLost, recordMembership } from './membership.mjs';
 
 const dead = () => false;
 async function withRoot(fn) {
@@ -92,4 +92,11 @@ test('a notice stays pending until one delivery is admitted, and a failed or sto
   assert.equal(starts.filter(s => typeof s === 'object').length, 1, 'only one concurrent deliverer');
   await clearLost(root);
   assert.deepEqual(await readdir(root), []);
+}));
+
+test('a waiting instance can take over the notice from a holder that was killed with the lock held', () => withRoot(async root => {
+  assert.equal(await noticeHolderGone(root), true, 'no lock');
+  await writeFile(join(root, 'agent-chat-lost-notice.lock'), '4242');
+  assert.equal(await noticeHolderGone(root, () => true), false, 'its holder is still delivering');
+  assert.equal(await noticeHolderGone(root, pid => pid !== 4242), true, 'its holder is gone');
 }));

@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { connectOwner } from './owner-ipc.mjs';
 import { createWaiting } from './waiting.mjs';
 import { VERSION } from './version.mjs';
-import { beginLostNotice, claimLostMembership, clearLost, clearMembership, endLostNotice, lostNotice, noticeLockName, readLost, recordMembership } from './membership.mjs';
+import { beginLostNotice, claimLostMembership, clearLost, clearMembership, endLostNotice, lostNotice, noticeHolderGone, noticeLockName, readLost, recordMembership } from './membership.mjs';
 
 async function copyCommand(command) {
   // Tests never touch the user's clipboard: they get copies in this file, and a test without it copies nothing.
@@ -431,10 +431,12 @@ void (async () => {
 })().catch(e => console.error('Agent Chat could not read the session name:', e?.message));
 // Desktop may start and discard several instances while resuming a chat. The notice stays
 // pending until one instance's send is admitted, so a discarded instance cannot lose it.
+// A holder that was killed leaves its lock behind, which no watch event reports, so its process is also checked.
 function lockReleased(root, ms) {
   return new Promise(resolve => {
-    const done = () => { clearTimeout(timer); watcher.close(); resolve(); };
+    const done = () => { clearTimeout(timer); clearInterval(check); watcher.close(); resolve(); };
     const timer = setTimeout(done, ms);
+    const check = setInterval(() => void noticeHolderGone(root).then(gone => gone && done(), () => {}), 500);
     const watcher = watch(root, (_, name) => { if (name === noticeLockName) done(); });
     watcher.on('error', done);
   });

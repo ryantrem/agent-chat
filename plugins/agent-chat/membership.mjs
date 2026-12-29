@@ -109,6 +109,13 @@ export async function beginLostNotice(root, alive = processAlive, pid = process.
   return 'busy';
 }
 
+// Whether the delivery lock is gone or its holder stopped without removing it (killed), so another instance can
+// take over the notice now.
+export async function noticeHolderGone(root, alive = processAlive) {
+  const holder = Number(await readFile(noticeLock(root), 'utf8').catch(e => e.code === 'ENOENT' ? 0 : ''));
+  return holder === 0 || (Number.isInteger(holder) && holder > 0 && !alive(holder));
+}
+
 export async function endLostNotice(root, delivered) {
   if (delivered) {
     const record = await pendingLost(root);
