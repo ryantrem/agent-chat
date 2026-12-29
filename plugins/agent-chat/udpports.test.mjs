@@ -63,16 +63,16 @@ test('ICE sockets bind inside the range, peers still connect, and exhaustion fai
     const guest = await peer({...base, AGENT_CHAT_UDP_PORTS: guestRange});
     const plain = await peer(base);
     peers.push(host, guest, plain);
-    await host.call('create', {name: 'Host', permission: 'full'});
+    await host.call('create', {name: 'Host'});
     const status = await host.call('status', {includeInvitations: true});
     assert.deepEqual(status.udpPorts, {range: hostRange, source: 'AGENT_CHAT_UDP_PORTS'});
     assert.match(status.statusMarkdown, new RegExp(`\\*\\*UDP ports:\\*\\* ${hostRange}`));
-    await plain.call('create', {name: 'Plain', permission: 'full'});
+    await plain.call('create', {name: 'Plain'});
     assert.deepEqual((await plain.call('status')).udpPorts, process.platform === 'win32'
       ? {range: '42800-42863', source: 'Windows default'} : undefined, 'unset: Windows default range, random elsewhere');
 
     const {offer} = await host.call('invite');
-    const {answer} = await guest.call('join', {name: 'Guest', offer, permission: 'full'});
+    const {answer} = await guest.call('join', {name: 'Guest', offer});
     await host.call('accept', {answer});
     const connected = async p => (await p.call('status')).peers.some(x => x.member && x.direct);
     for (const end = Date.now() + 60000; !(await connected(host) && await connected(guest)); await sleep(200))
@@ -88,7 +88,7 @@ test('ICE sockets bind inside the range, peers still connect, and exhaustion fai
       const other = await peer(base);
       peers.push(other);
       const {offer: o2} = await plain.call('invite');
-      const {answer: a2} = await other.call('join', {name: 'Other', offer: o2, permission: 'full'});
+      const {answer: a2} = await other.call('join', {name: 'Other', offer: o2});
       await plain.call('accept', {answer: a2});
       for (const end = Date.now() + 60000; !(await connected(plain) && await connected(other)); await sleep(200))
         assert.ok(Date.now() < end, 'default-range members connect');
@@ -101,14 +101,14 @@ test('ICE sockets bind inside the range, peers still connect, and exhaustion fai
     // A two-port range runs out after a few invitations (one socket per interface address).
     const tight = await peer({...base, AGENT_CHAT_UDP_PORTS: `${start + 25}-${start + 26}`});
     peers.push(tight);
-    await tight.call('create', {name: 'Tight', permission: 'full'});
+    await tight.call('create', {name: 'Tight'});
     let exhausted;
     for (let i = 0; i < 8 && !exhausted; i++) await tight.call('invite').catch(e => { exhausted = e; });
     assert.match(exhausted?.message ?? '', new RegExp(`No free UDP port in AGENT_CHAT_UDP_PORTS=${start + 25}-${start + 26}`));
 
     const invalid = await peer({...base, AGENT_CHAT_UDP_PORTS: '80'});
     peers.push(invalid);
-    await invalid.call('create', {name: 'Invalid', permission: 'full'});
+    await invalid.call('create', {name: 'Invalid'});
     assert.match((await invalid.call('status')).udpPorts.error, /must be a range/);
     await assert.rejects(invalid.call('invite'), /AGENT_CHAT_UDP_PORTS must be/);
   } finally {

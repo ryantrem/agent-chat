@@ -190,7 +190,7 @@ test('a recorded setup range is used for new links without a restart and shown i
     return JSON.parse(r.content[0].text);
   };
   try {
-    await call('create', {name: 'Host', permission: 'full'});
+    await call('create', {name: 'Host'});
     // Let the read-only check finish first: with no matching rule it forgets a recorded range.
     if (['win32', 'darwin'].includes(process.platform)) await call('firewall');
     assert.deepEqual((await call('status')).udpPorts, process.platform === 'win32' ? {range: '42800-42863', source: 'Windows default'} : undefined);
@@ -226,7 +226,7 @@ test('a firewall hint missed by a fast create is delivered once through agent_ch
   };
   const slow = await open(1500), fast = await open(0);
   try {
-    const created = await slow.call('create', {name: 'Host', permission: 'full'});
+    const created = await slow.call('create', {name: 'Host'});
     assert.doesNotMatch(created.nextStep, /agent-chat firewall/, 'the check had not finished yet');
     for (const end = Date.now() + 10000; !slow.notices.includes('inbox-ready') && Date.now() < end;) await new Promise(r => setTimeout(r, 100));
     assert.ok(slow.notices.includes('inbox-ready'), 'the owed hint wakes the client');
@@ -238,7 +238,7 @@ test('a firewall hint missed by a fast create is delivered once through agent_ch
     assert.equal((await slow.call('read')).events.length, 0, 'delivered once');
     assert.doesNotMatch((await slow.call('invite')).nextStep, /agent-chat firewall/, 'not repeated inline');
 
-    await fast.call('create', {name: 'Guest', permission: 'full'});
+    await fast.call('create', {name: 'Guest'});
     // Once the check has finished, the next create, join or invite reply shows the hint inline instead.
     await new Promise(r => setTimeout(r, 300));
     assert.match((await fast.call('invite')).nextStep, /Run `\/agent-chat firewall`/);

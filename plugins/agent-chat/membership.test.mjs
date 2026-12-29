@@ -66,7 +66,7 @@ test('the notice names participants and the same-name rejoin path', () => {
   const notice = lostNotice({name: 'MSDevBox1', others: ['🍎 Mac', 'Bob']});
   assert.match(notice, /^💬 You were disconnected from the Agent Chat room with 🍎 Mac, Bob as MSDevBox1/);
   assert.match(notice, /`\/agent-chat invite`/);
-  assert.match(notice, /`\/agent-chat join MSDevBox1 <chat\|read\|full> <invitation-code>`/);
+  assert.match(notice, /`\/agent-chat join MSDevBox1 <invitation-code>`/);
   assert.match(notice, /`\/agent-chat keep-alive`/);
 });
 

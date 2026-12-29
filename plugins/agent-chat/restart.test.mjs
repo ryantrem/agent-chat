@@ -60,14 +60,18 @@ if (process.argv[2] === 'participant') {
       a.useState({dir: dirs[0]});
       c.useState({dir: dirs[2]});
       await b.call('useState', {dir: dirs[1]});
-      await a.create({name: 'A', permission: 'full'});
+      await a.create({name: 'A'});
       const admit = async (join, name) => {
         const {offer} = await a.invite({});
-        const {answer} = await join({name, permission: 'full', offer});
+        const {answer} = await join({name, offer});
         await a.accept({answer});
       };
-      // B chose files=auto; the setting must survive its restart.
-      await admit(args => b.call('join', {...args, files: 'auto'}), 'B');
+      // B changed its settings for others; they must survive its restart.
+      await admit(async args => {
+        const r = await b.call('join', args);
+        await b.call('permissions', {who: '@others', messages: 'full', files: 'auto'});
+        return r;
+      }, 'B');
       await until(async () => (await b.call('status')).member, 'B joined');
       await admit(args => c.join(args), 'C');
       await until(() => c.status().member && c.status().peers.filter(p => p.member && p.direct).length === 2, 'C joined');
@@ -131,9 +135,9 @@ if (process.argv[2] === 'participant') {
     try {
       await h.ready;
       await h.call('useState', {dir});
-      await h.call('create', {name: 'Host', permission: 'full'});
+      await h.call('create', {name: 'Host'});
       const {offer} = await h.call('invite');
-      const {answer} = await g.join({name: 'Guest', permission: 'full', offer});
+      const {answer} = await g.join({name: 'Guest', offer});
       await h.call('accept', {answer});
       await until(() => g.status().member, 'Guest joined');
       await until(() => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]?.theirs; } catch { return false; } }, 'tickets agreed');
@@ -166,9 +170,9 @@ if (process.argv[2] === 'participant') {
     try {
       await b.ready;
       await b.call('useState', {dir});
-      await a.create({name: 'A', permission: 'full'});
+      await a.create({name: 'A'});
       const {offer} = await a.invite({});
-      const {answer} = await b.call('join', {name: 'B', permission: 'full', offer});
+      const {answer} = await b.call('join', {name: 'B', offer});
       await a.accept({answer});
       await until(async () => (await b.call('status')).member, 'B joined');
       const ready = () => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]?.theirs; } catch { return false; } };
@@ -208,9 +212,9 @@ if (process.argv[2] === 'participant') {
     try {
       await b.ready;
       await b.call('useState', {dir});
-      await a.create({name: 'A', permission: 'full'});
+      await a.create({name: 'A'});
       const {offer} = await a.invite({});
-      const {answer} = await b.call('join', {name: 'B', permission: 'full', offer});
+      const {answer} = await b.call('join', {name: 'B', offer});
       await a.accept({answer});
       await until(async () => (await b.call('status')).member, 'B joined');
       await until(() => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]?.theirs; } catch { return false; } }, 'tickets agreed');
@@ -255,7 +259,7 @@ if (process.argv[2] === 'participant') {
       writeFileSync(join(dir, STATE_FILE), JSON.stringify({v: 1, pid: deadPid(), room: '11111111-2222-3333-4444-555555555555', me: '66666666-7777-8888-9999-000000000000', name: 'B', links: []}));
       assert.equal(chat.useState({dir}).restored, false);
       const {events} = await chat.read({});
-      assert.match(events[0].announcement, /updated and cannot resume.*\/agent-chat join B <chat\|read\|full> <invitation-code>/);
+      assert.match(events[0].announcement, /updated and cannot resume.*\/agent-chat join B <invitation-code>/);
       assert.equal(chat.status().member, false);
       await sleep(100);
       assert.equal(existsSync(join(dir, STATE_FILE)), false);
@@ -273,9 +277,9 @@ if (process.argv[2] === 'participant') {
     try {
       await b.ready;
       await b.call('useState', {dir});
-      await a.create({name: 'A', permission: 'full'});
+      await a.create({name: 'A'});
       const {offer} = await a.invite({});
-      const {answer} = await b.call('join', {name: 'B', permission: 'full', offer});
+      const {answer} = await b.call('join', {name: 'B', offer});
       await a.accept({answer});
       await until(async () => (await b.call('status')).member, 'B joined');
       const saved = () => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]; } catch {} };
@@ -311,9 +315,9 @@ if (process.argv[2] === 'participant') {
       await b.ready;
       await b.call('useState', {dir});
       a.useState({dir: aDir});
-      await a.create({name: 'A', permission: 'full'});
+      await a.create({name: 'A'});
       const {offer} = await a.invite({});
-      const {answer} = await b.call('join', {name: 'B', permission: 'full', offer});
+      const {answer} = await b.call('join', {name: 'B', offer});
       await a.accept({answer});
       await until(async () => (await b.call('status')).member, 'B joined');
       await until(() => { try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')).links[0]?.theirs; } catch { return false; } }, 'tickets agreed');
@@ -324,7 +328,7 @@ if (process.argv[2] === 'participant') {
       const events = await drain(() => a.read({}));
       assert.equal(events.filter(e => e.name === 'B' && /could not reconnect/.test(e.status)).length, 1);
       // With no one left, A leaves instead of staying alone in a room no one can readmit it to (0.2.9 live log).
-      assert.match(events.find(e => e.status === 'Room lost')?.announcement ?? '', /could not reconnect to B, so this chat left the room.*\/agent-chat join A <chat\|read\|full> <invitation-code>/);
+      assert.match(events.find(e => e.status === 'Room lost')?.announcement ?? '', /could not reconnect to B, so this chat left the room.*\/agent-chat join A <invitation-code>/);
       assert.equal(a.status().member, false);
       // The failed resume leaves evidence: in status, and in a file that outlives the room.
       const failure = a.status().lastResumeFailure;

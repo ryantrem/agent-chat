@@ -62,9 +62,9 @@ test('independent owner retains direct identity and unread events after adapter 
     const adapter = await connect(await connectOwner(root), attaching);
     await assert.rejects(async () => connect(await connectOwner(root), attaching), /Could not attach/);
     const peer = await connect(new StdioClientTransport({command: process.execPath, args: [server], env}));
-    await call(adapter, 'create', {name: 'Owner', permission: 'full'});
+    await call(adapter, 'create', {name: 'Owner'});
     const {offer} = await call(adapter, 'invite');
-    const {answer} = await call(peer, 'join', {name: 'Peer', offer, permission: 'full'});
+    const {answer} = await call(peer, 'join', {name: 'Peer', offer});
     await call(adapter, 'accept', {answer});
     await until(async () => (await call(adapter, 'status')).peers.some(p => p.member && p.direct) &&
       (await call(peer, 'status')).peers.some(p => p.member && p.direct));

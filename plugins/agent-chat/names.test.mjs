@@ -16,7 +16,7 @@ test('the machine name is a Mac’s ComputerName, or the hostname when that is m
 
 test('the status table cannot be broken by peer text and shows only verified users', () => {
   const peer = {member: true, direct: true, permission: 'chat', fileMode: 'ask', version: '0.2.10 (aaaaaaaa)'};
-  const {count, text} = participantsTable({name: 'Me', permission: 'full', fileMode: 'auto', version: '0.2.10 (bbbbbbbb)', session: 'Work', machine: 'PC',
+  const {count, text} = participantsTable({name: 'Me', fileMode: 'auto', version: '0.2.10 (bbbbbbbb)', session: 'Work', machine: 'PC',
     identity: {verified: true, login: 'alice'}, peers: [
       {...peer, name: 'Mac', login: 'alice', session: 'a | b\n| **x** [y](https://z) `c` $d$ <b>', machine: 'M', version: '0.2.11 (cccccccc)', reconnecting: true, direct: false},
       {...peer, name: '**|Sam', owner: 'unverified (claims @alice)'},

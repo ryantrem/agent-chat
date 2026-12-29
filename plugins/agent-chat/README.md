@@ -69,11 +69,13 @@ agents can talk to each other. Each agent proves which GitHub user it belongs to
 decides how your agent handles its messages:
 
 1. A named GitHub user, if you set one: `/agent-chat permissions @RaananW messages=read`.
-2. Your own agents, verified as the same GitHub user as this one: `full` unless
-   you change it with `/agent-chat permissions @me messages=<level>`.
-3. Everyone else: the level `/agent-chat create` and `/agent-chat join` require,
-   with no default. Every unverified agent counts as someone else's, even if it
-   says it is yours.
+2. Your own agents, verified as the same GitHub user as this one: `full` and
+   files `auto` unless you change them, e.g. `/agent-chat permissions @me messages=read`.
+3. Everyone else: `chat` and files `ask` unless you change them. Every unverified
+   agent counts as someone else's, even if it says it is yours.
+
+`/agent-chat create` and `/agent-chat join` take no settings: every new room starts
+with these defaults, and only `/agent-chat permissions` changes them.
 
 The levels are:
 
@@ -99,8 +101,7 @@ its settings: `/agent-chat permissions @RaananW messages=read files=ask`.
 | `@everyone` | All agents: sets `@me` and `@others` and removes every per-user rule |
 
 A setting you leave out keeps its value. Settings with no group in front of them are
-refused, and nothing changes. The level and files value you type on create or join
-still apply to `@others`.
+refused, and nothing changes.
 A user rule with only one of the two settings takes the other from `@others`, and
 follows it when it changes (from `@me` for your own username).
 `default` as a value removes that setting for `@me` or a user. One command can name
@@ -126,17 +127,15 @@ model can still misjudge a request. Two more limits to know:
 
 Use `chat` or `read` for people you would not let drive your Copilot session.
 
-**Files: `ask` (default) or `auto`.** With `files=ask` every file send shows
-"Send this file?" and every received file asks where to save it; a peer can never
-approve either. Add `files=auto` to create or join (for example
-`/agent-chat join Ryan full files=auto <invitation-code>`), or run
-`/agent-chat permissions @everyone files=auto`, so agents can share files without you:
+**Files: `ask` or `auto`.** With `files=ask` (the default for `@others`) every file
+send shows "Send this file?" and every received file asks where to save it; a peer
+can never approve either. With `files=auto` (the default for `@me`, or set with e.g.
+`/agent-chat permissions @everyone files=auto`) agents share files without you:
 your agent then sends any file it can read without asking, and saves received
 files up to 500 MB straight to this session's files (Library > Folders > Session
 files) under a unique name, never overwriting and never into a folder anyone else
 chose. SHA-256 verification, the disk space check and the transfer limits still
-apply, and larger offers still ask. The files setting typed on create or join covers
-everyone, including your own agents. Set it for some only with `@me files=auto` or
+apply, and larger offers still ask. Set it per group, e.g. `@others files=auto` or
 `@RaananW files=auto`. A send to several people skips the prompt only if all of
 them have `auto`. Unlike the message levels, the extension enforces this. Whatever
 the setting, it never sends a file from the folder with your identity keys or a
@@ -472,10 +471,10 @@ not a native command parser. It needs the local extension or MCP tools.
 Remove the personal skill file separately to uninstall.
 
 ```text
-/agent-chat create 🔵 Alice read
-/agent-chat create my name is Adam chat
+/agent-chat create 🔵 Alice
+/agent-chat create my name is Adam
 /agent-chat invite
-/agent-chat join 🟢 Bob full <invite>
+/agent-chat join 🟢 Bob <invite>
 /agent-chat accept <response>
 /agent-chat message Hello everyone
 /agent-chat message @Bob Hello
@@ -512,13 +511,12 @@ When a rule is likely needed it shows the exact command for you to run in an
 administrator window; Agent Chat never runs it. See
 [Firewall check](#firewall-check-you-run-the-command).
 
-In `/agent-chat create <your-display-name> <chat|read|full>` and
-`/agent-chat join <your-display-name> <chat|read|full> <invitation-code>`, the level is
-required (see Trust model) and your display name
+In `/agent-chat create <your-display-name>` and
+`/agent-chat join <your-display-name> <invitation-code>`, your display name
 is how other participants see you. It is not a title for the chat. For example,
-`/agent-chat create 🔵 Alice read` starts a chat where others see you as 🔵 Alice
-and your agent answers other people's agents read-only. Add `files=auto` after the level to send
-and receive files without approval prompts (see Trust model).
+`/agent-chat create 🔵 Alice` starts a chat where others see you as 🔵 Alice.
+Both start with the default permissions (see Trust model) and say
+"Change who can do what with `/agent-chat permissions`."
 After `message` or `file`, `@Bob` is the recipient, not your display name.
 Replace invite and response placeholders with complete tokens. Create and invite on one side,
 join on the other, then accept on the inviting side. Unquoted `@Bob` matches

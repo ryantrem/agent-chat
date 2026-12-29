@@ -81,7 +81,8 @@ if (process.argv[2] === 'participant') {
   const peer = (chat, name) => chat.status().peers.find(p => p.name === name && p.member);
   async function admit(host, guest, name, permission = 'chat') {
     const {offer} = await host.invite({});
-    const {answer} = await guest.join({name, permission, offer});
+    const {answer} = await guest.join({name, offer});
+    if (permission !== 'chat') guest.permissions({who: '@others', messages: permission});
     await host.accept({answer});
     await until(() => guest.status().member && peer(host, name)?.direct, `${name} joined`);
   }
@@ -158,7 +159,7 @@ if (process.argv[2] === 'participant') {
     const forger = chatFor(Object.create(evil, {sign: {value: args => ({...evil.sign(args), login: 'alice'})}}));
     const replayer = chatFor(Object.create(evil, {sign: {value: () => captured}}));
     try {
-      a.create({name: 'A', permission: 'chat'});
+      a.create({name: 'A'});
       await until(() => a.status().identity.verified, 'A has its proof');
       await admit(a, b, 'B');
       await admit(a, r, 'R', 'read');
@@ -175,7 +176,7 @@ if (process.argv[2] === 'participant') {
       assert.deepEqual(levels(), ['full', 'read', 'chat', 'chat'], 'a forger gets neither its real nor its claimed owner’s setting');
       a.permissions({who: '@me', messages: 'read'});
       a.permissions({who: '@alice', messages: 'full'});
-      assert.deepEqual([levels()[0], peer(a, 'B').handling.files, peer(a, 'R').handling.files], ['full', 'ask', 'auto'], 'a named user comes before @me');
+      assert.deepEqual([levels()[0], peer(a, 'B').handling.files, peer(a, 'R').handling.files], ['full', 'auto', 'auto'], 'a named user comes before @me');
       const covers = () => Object.fromEntries(a.permissions().rules.map(x => [x.who, x.appliesTo]));
       assert.deepEqual(covers(), {'@me': [], '@Raanan': ['R'], '@mallory': [], '@alice': ['B'], '@others': ['Forger', 'Replayer']});
       a.permissions({who: '@alice', messages: 'default'});
@@ -222,7 +223,7 @@ if (process.argv[2] === 'participant') {
     // The timer A set last, which replaces any earlier one.
     const fire = () => { const timer = timers.at(-1); timers.length = 0; timer?.fn(); };
     try {
-      a.create({name: 'A', permission: 'chat'});
+      a.create({name: 'A'});
       await until(() => a.status().identity.verified, 'A has its proof');
       await admit(a, b, 'B');
       const mine = () => peer(a, 'B').owner === '@alice (you), verified' && peer(a, 'B').handling.messages === 'full';
@@ -298,10 +299,10 @@ if (process.argv[2] === 'participant') {
     try {
       a.about({session: 'Secret plan', machine: 'SECRET-PC'});
       r.about({session: 'Raanan session', machine: 'Raanan machine'});
-      a.create({name: 'A', permission: 'chat'});
+      a.create({name: 'A'});
       await until(() => a.status().identity.verified, 'A has its proof');
       const invitation = await a.invite({});
-      const {answer} = await b.join({name: 'B', permission: 'chat', offer: invitation.offer});
+      const {answer} = await b.join({name: 'B', offer: invitation.offer});
       for (const code of [invitation.offer, answer]) {
         // p3s: a 6-byte checksum, then Brotli, in Base64URL with + for _.
         const text = brotliDecompressSync(Buffer.from(code.replace(/^p3s\./, '').replaceAll('+', '_'), 'base64url').subarray(6)).toString();
@@ -346,7 +347,7 @@ if (process.argv[2] === 'participant') {
     const b = chatFor(machine(gh, 'laptop', 'alice', {store: broken}));
     try {
       const start = Date.now();
-      a.create({name: 'A', permission: 'chat'});
+      a.create({name: 'A'});
       await admit(a, b, 'B', 'full');
       assert.ok(Date.now() - start < 9000, 'joined before the first GitHub request timed out');
       await until(() => !/still being set up/.test(a.status().identity.reason + b.status().identity.reason), 'both reasons known');
@@ -365,7 +366,8 @@ if (process.argv[2] === 'participant') {
     const folder = join(gh.root, 'pc', 'identity'), state = mkdtempSync(join(gh.root, 'state-'));
     try {
       a.useState({dir: state});
-      a.create({name: 'A', permission: 'full', files: 'auto'});
+      a.create({name: 'A'});
+      a.permissions({who: '@everyone', messages: 'full', files: 'auto'});
       await until(() => a.status().identity.verified, 'A has its proof');
       await admit(a, b, 'B', 'full');
       symlinkSync(folder, join(gh.root, 'innocent'), 'junction');
@@ -390,9 +392,9 @@ if (process.argv[2] === 'participant') {
       const b = await start('normal');
       await b.call('useState', {dir});
       a.about({session: 'A session'});
-      a.create({name: 'A', permission: 'chat'});
+      a.create({name: 'A'});
       const {offer} = await a.invite({});
-      const {answer} = await b.call('join', {name: 'B', permission: 'chat', offer});
+      const {answer} = await b.call('join', {name: 'B', offer});
       await a.accept({answer});
       const verified = async p => (await p.call('status')).peers.some(x => x.member && x.direct && !x.reconnecting && x.owner === '@alice (you), verified' && x.handling.messages === 'full');
       const seen = () => peer(a, 'B')?.owner === '@alice (you), verified' && peer(a, 'B').direct && !peer(a, 'B').reconnecting;

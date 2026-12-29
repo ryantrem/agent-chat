@@ -197,7 +197,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     const settle = () => sleep(1500);
 
     const first = start();
-    await first.call('agent_chat_create', {name: 'MSDevBox1', permission: 'full'});
+    await first.call('agent_chat_create', {name: 'MSDevBox1'});
     await first.kill();
     const resumed = [start(), start(), start()];
     // Wait for the first notice (slow under a loaded test run), then long enough to catch any duplicate.
@@ -212,12 +212,12 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
       const status = await r.call('agent_chat_status');
       assert.equal(status.member, false);
       assert.equal(status.previousRoomLost.name, 'MSDevBox1');
-      assert.match(status.nextStep, /\/agent-chat join MSDevBox1 <chat\|read\|full> <invitation-code>/);
+      assert.match(status.nextStep, /\/agent-chat join MSDevBox1 <invitation-code>/);
     }
 
     const [active, ...idle] = resumed;
     await Promise.all(idle.map(r => r.kill()));
-    await active.call('agent_chat_create', {name: 'MSDevBox1', permission: 'full'});
+    await active.call('agent_chat_create', {name: 'MSDevBox1'});
     assert.equal((await active.call('agent_chat_status')).previousRoomLost, undefined);
     await active.kill();
 
@@ -232,7 +232,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     assert.deepEqual(disposed.sends, []);
     assert.equal(survivor.sends.length, 1, 'the survivor reports the loss after a failed send');
     await disposed.kill();
-    await survivor.call('agent_chat_create', {name: 'MSDevBox1', permission: 'full'});
+    await survivor.call('agent_chat_create', {name: 'MSDevBox1'});
     await survivor.kill();
 
     // An instance killed while its send is pending must not hold the notice forever.
@@ -249,7 +249,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     assert.deepEqual(again.sends, [], 'no repeat after delivery');
     await again.kill();
     const active2 = later;
-    await active2.call('agent_chat_create', {name: 'MSDevBox1', permission: 'full'});
+    await active2.call('agent_chat_create', {name: 'MSDevBox1'});
     await active2.call('agent_chat_leave');
     await active2.kill();
     const afterLeave = start();
@@ -260,7 +260,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
 
     // An older pending notice is superseded when the chat is in a room again before it is sent.
     const rejoined = start({AGENT_CHAT_NOTICE_GRACE_MS: '1500'});
-    await rejoined.call('agent_chat_create', {name: 'MSDevBox1', permission: 'full'});
+    await rejoined.call('agent_chat_create', {name: 'MSDevBox1'});
     await writeFile(join(root, 'agent-chat-membership-lost-v1.json'), JSON.stringify({name: 'Old room', others: []}));
     await sleep(2500);
     assert.deepEqual(rejoined.sends, [], 'no stale notice while the chat is in a room');
@@ -274,7 +274,7 @@ test('a resumed chat reports a lost room once, and not after leave or owner reat
     const [ready] = await once(owner.stdout, 'data');
     assert.match(String(ready), /owner ready/);
     const withOwner = start();
-    await withOwner.call('agent_chat_create', {name: 'MSDevBox1', permission: 'full'});
+    await withOwner.call('agent_chat_create', {name: 'MSDevBox1'});
     await withOwner.kill();
     const reattached = start();
     await settle();
@@ -319,7 +319,7 @@ test('the adapter starts its server without node on PATH', {timeout: 60000}, asy
       child.stdin.write(JSON.stringify({id: n, name, args}) + '\n');
       return reply;
     };
-    const created = await call(1, 'agent_chat_create', {name: 'No PATH', permission: 'full'});
+    const created = await call(1, 'agent_chat_create', {name: 'No PATH'});
     assert.equal(created.resultType, 'success', created.textResultForLlm);
     const status = JSON.parse((await call(2, 'agent_chat_status')).textResultForLlm);
     assert.equal(status.member, true);
@@ -384,7 +384,7 @@ async function threeWay({hangJoinWake, hold}) {
     const token = command => command.trim().split(/\s+/).pop();
     const admit = async (call, name) => {
       const {command} = await host('agent_chat_invite');
-      const {command: answer} = await call('join', {name, permission: 'full', offer: token(command)});
+      const {command: answer} = await call('join', {name, offer: token(command)});
       await host('agent_chat_accept', {answer: token(answer)});
       await until(async () => (await call('status')).member, `${name} admitted`);
     };
@@ -394,7 +394,7 @@ async function threeWay({hangJoinWake, hold}) {
       return events;
     };
 
-    await host('agent_chat_create', {name: 'Host', permission: 'full'});
+    await host('agent_chat_create', {name: 'Host'});
     const a = await guest('Guest A');
     await admit(a, 'Guest A');
     await until(() => sends.length >= 1, 'wake for Guest A joining');
@@ -497,17 +497,17 @@ test('a held wake send still counts after leave and rejoin', win, async () => {
     const token = command => command.trim().split(/\s+/).pop();
     const admit = async (call, name) => {
       const {command} = await host('agent_chat_invite');
-      const {command: answer} = await call('join', {name, permission: 'full', offer: token(command)});
+      const {command: answer} = await call('join', {name, offer: token(command)});
       await host('agent_chat_accept', {answer: token(answer)});
       await until(async () => (await call('status')).member, `${name} admitted`);
     };
 
     child.stdin.write(JSON.stringify({hold: true}) + '\n');
-    await host('agent_chat_create', {name: 'Host', permission: 'full'});
+    await host('agent_chat_create', {name: 'Host'});
     await admit(await guest('Guest A'), 'Guest A');
     await until(() => hung.length === 1, 'the join wake is held');
     await host('agent_chat_leave');
-    await host('agent_chat_create', {name: 'Host', permission: 'full'});
+    await host('agent_chat_create', {name: 'Host'});
     const b = await guest('Guest B');
     await admit(b, 'Guest B');
     await b('send', {to: 'Host', text: 'after rejoin'});
@@ -571,7 +571,7 @@ async function harness(t, prefix, n, extraEnv = {}) {
     guests.push(client);
     const call = async (action, args = {}) => JSON.parse((await client.callTool({name: 'agent_chat_' + action, arguments: args})).content[0].text);
     const {command} = await host('agent_chat_invite');
-    const {command: answer} = await call('join', {name, permission: 'full', offer: token(command)});
+    const {command: answer} = await call('join', {name, offer: token(command)});
     await host('agent_chat_accept', {answer: token(answer)});
     await until(async () => (await call('status')).member, `${name} admitted`);
     return call;
@@ -582,7 +582,7 @@ async function harness(t, prefix, n, extraEnv = {}) {
 
 test('status keeps connection details in their own section, after every pending invitation', win, async t => {
   const h = await harness(t, 'sections', 6);
-  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  await h.host('agent_chat_create', {name: 'Host'});
   const invites = [await h.host('agent_chat_invite'), await h.host('agent_chat_invite')];
   const commands = invites.map(i => i.command);
   // Each invitation reports copied, and went to the test's file rather than the clipboard.
@@ -607,7 +607,7 @@ test('status keeps connection details in their own section, after every pending 
 // task, and every later wake queued behind it. Now a wake waits for the turn to end, then runs at once.
 test('with keep-alive on, a wake waits for the turn to end instead of getting stuck', win, async t => {
   const h = await harness(t, 'turn', 6, {AGENT_CHAT_WAKE_RECHECK_MS: '1000'});
-  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  await h.host('agent_chat_create', {name: 'Host'});
   assert.equal((await h.host('agent_chat_status')).keepAlive.mode, 'on');
   h.control({turn: true});
   await h.guest('Guest');
@@ -624,7 +624,7 @@ test('with keep-alive on, a wake waits for the turn to end instead of getting st
 // user prompt flushes them, nothing is left unread, so the prompt hook blocks the stale copy.
 test('a wake stuck past assistant.idle is replaced, and its stale copy is blocked', win, async t => {
   const h = await harness(t, 'stuck', 7, {AGENT_CHAT_WAKE_RECHECK_MS: '1000'});
-  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  await h.host('agent_chat_create', {name: 'Host'});
   h.control({stickNext: true});
   await h.guest('Guest');
   await h.until(() => h.seen.stuckSend.length === 1, 'the join wake gets stuck');
@@ -644,7 +644,7 @@ test('a wake stuck past assistant.idle is replaced, and its stale copy is blocke
 // with nothing unread, and no wake is sent.
 test('no wake follows leave', win, async t => {
   const h = await harness(t, 'leave', 8, {AGENT_CHAT_WAKE_RECHECK_MS: '1000'});
-  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  await h.host('agent_chat_create', {name: 'Host'});
   h.control({turn: true});
   await h.guest('Guest');
   await sleep(1500);
@@ -671,7 +671,7 @@ test('leftover stuck wakes with nothing unread are blocked as they start', win, 
 // when the next user prompt flushes the queue, that one wake runs without a manual read first.
 test('a stuck wake is not replaced on time alone during a long stall', win, async t => {
   const h = await harness(t, 'stall', 'a', {AGENT_CHAT_WAKE_RECHECK_MS: '300', AGENT_CHAT_WAKE_REPLACE_MS: '1000'});
-  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  await h.host('agent_chat_create', {name: 'Host'});
   h.control({stickNext: true});
   await h.guest('Guest');
   await h.until(() => h.seen.stuckSend.length === 1, 'the join wake gets stuck');
@@ -696,12 +696,12 @@ test('a stuck wake is not replaced on time alone during a long stall', win, asyn
 // send), and blocking it wakes the new room.
 test('a wake queued before leave is blocked locally; the new room gets its own', win, async t => {
   const h = await harness(t, 'regen', 'b', {AGENT_CHAT_WAKE_RECHECK_MS: '300', AGENT_CHAT_WAKE_REPLACE_MS: '600000'});
-  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  await h.host('agent_chat_create', {name: 'Host'});
   h.control({stickNext: true});
   await h.guest('Guest A');
   await h.until(() => h.seen.stuckSend.length === 1, 'the first room’s wake gets stuck');
   await h.host('agent_chat_leave');
-  await h.host('agent_chat_create', {name: 'Host', permission: 'full'});
+  await h.host('agent_chat_create', {name: 'Host'});
   await h.guest('Guest B');
   await new Promise(r => setTimeout(r, 1500));
   assert.equal(h.seen.stuckSend.length + h.seen.send.length, 1, 'no second send behind the held one');

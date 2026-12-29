@@ -27,13 +27,13 @@ test('a queued join that times out tells the inviter to relay it to the guest', 
     args.findLast(arg => typeof arg === 'function')?.(null);
   };
   try {
-    await a.create({name: 'A', permission: 'full'});
+    await a.create({name: 'A'});
     const first = await a.invite({}), second = await a.invite({});
     // B's admission stalls (its packets are dropped), holding the lock while C's answer waits in the queue.
     silence = true;
-    const {answer: bAnswer} = await b.join({name: 'B', permission: 'full', offer: first.offer});
+    const {answer: bAnswer} = await b.join({name: 'B', offer: first.offer});
     silence = false;
-    const {answer: cAnswer} = await c.join({name: 'C', permission: 'full', offer: second.offer});
+    const {answer: cAnswer} = await c.join({name: 'C', offer: second.offer});
     await a.accept({answer: bAnswer});
     await a.accept({answer: cAnswer});
     let notice;

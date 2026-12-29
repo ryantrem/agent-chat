@@ -51,7 +51,7 @@ test('while a member is away invitations and joins go ahead; one that stays away
     const d = createChat(() => {}, async () => true);
     chats.push(d);
     const {offer} = await a.invite({});
-    const {answer} = await d.join({name: 'D', permission: 'full', offer});
+    const {answer} = await d.join({name: 'D', offer});
     await a.accept({answer});
     await until(() => d.status().member && sees(d, 'B', 'direct'), 'D joined without waiting for C', 20000);
     assert.ok(sees(d, 'C', 'reconnecting'), 'D sees C reconnecting');

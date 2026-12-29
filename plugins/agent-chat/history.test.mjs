@@ -23,11 +23,11 @@ test('different reserved-name history does not block a later join', {timeout: 18
   };
   const admit = async (guest, name) => {
     const {offer} = await a.invite({});
-    const {answer} = await guest.join({name, permission: 'full', offer});
+    const {answer} = await guest.join({name, offer});
     await a.accept({answer});
   };
   try {
-    await a.create({name: 'A', permission: 'full'});
+    await a.create({name: 'A'});
     await admit(b, 'B');
     await until(() => b.status().member, 'B joined');
     dropCommits = true;

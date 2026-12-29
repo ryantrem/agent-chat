@@ -24,9 +24,9 @@ test('a 10 s network outage does not remove a member', {timeout: 60000}, async (
     args.findLast(arg => typeof arg === 'function')?.(null);
   };
   try {
-    await a.create({name: 'A', permission: 'full'});
+    await a.create({name: 'A'});
     const {offer} = await a.invite({});
-    const {answer} = await b.join({name: 'B', permission: 'full', offer});
+    const {answer} = await b.join({name: 'B', offer});
     await a.accept({answer});
     await until(() => b.status().member, 'B joined');
     const ports = new Set([a, b].flatMap(chat => chat.status().peers.flatMap(p => p.rawUdp.map(r => Number(r.socket.split(':').pop())))));
@@ -74,14 +74,14 @@ test('a lost link between two members does not stop a join, and heals through th
   };
   const admit = async (guest, name) => {
     const {offer} = await a.invite({});
-    const {answer} = await guest.join({name, permission: 'full', offer});
+    const {answer} = await guest.join({name, offer});
     await a.accept({answer});
     await until(() => guest.status().member, `${name} joined`, 30000);
   };
   const ports = (chat, other) => chat.status().peers.find(p => p.name === other).rawUdp.map(r => Number(r.socket.split(':').pop()));
   const linked = (x, n) => x.status().peers.some(p => p.name === n && p.member && p.direct && !p.reconnecting);
   try {
-    await a.create({name: 'A', permission: 'full'});
+    await a.create({name: 'A'});
     await admit(b, 'B');
     await admit(c, 'C');
     await until(() => linked(b, 'C'), 'B sees C');

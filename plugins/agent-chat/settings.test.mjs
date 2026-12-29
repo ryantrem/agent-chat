@@ -15,36 +15,36 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (ok, what, ms = 30000) => { for (const end = Date.now() + ms; !ok(); await sleep(100)) assert.ok(Date.now() < end, what); };
 const peer = (chat, name) => chat.status().peers.find(p => p.name === name && p.member);
 
-// Settings are local: create and join take an optional files setting (default ask), each side shows the
-// other's, and nothing a peer sends changes this side's settings.
-test('files on create and join, shown to peers, never changed by a peer', {timeout: 60000}, async () => {
+// Settings are local: create and join take no settings (others get chat and ask, this user's own agents full and
+// auto), only /agent-chat permissions changes them, each side shows the other's, and nothing a peer sends changes them.
+test('create and join use the defaults; only permissions changes them, shown to peers, never changed by a peer', {timeout: 60000}, async () => {
   const a = createChat(() => {}, async () => true), b = createChat(() => {}, async () => true), c = createChat(() => {}, async () => true);
   try {
-    assert.equal(a.create({name: 'A', permission: 'read'}).fileMode, 'ask', 'create defaults to ask');
+    const created = a.create({name: 'A'});
+    assert.deepEqual([created.permission, created.fileMode], ['chat', 'ask'], 'create uses the defaults');
+    assert.deepEqual(a.permissions({}).mine, {messages: 'full', files: 'auto', login: undefined}, 'own agents: full and auto');
     assert.throws(() => b.permissions({files: 'auto'}), /Not in a chat/);
-    const admit = async (chat, name, files) => {
+    const admit = async (chat, name) => {
       const {offer} = await a.invite({});
-      const {answer} = await chat.join({name, permission: 'full', offer, ...(files && {files})});
+      const {answer} = await chat.join({name, offer});
       await a.accept({answer});
       await until(() => chat.status().member && peer(a, name)?.direct, `${name} joined`);
     };
-    await admit(b, 'B', 'auto');
+    await admit(b, 'B');
     await admit(c, 'C');
-    assert.equal(b.status().fileMode, 'auto', 'join with files=auto');
-    assert.equal(c.status().fileMode, 'ask', 'join without files');
+    for (const x of [b, c]) assert.deepEqual([x.status().permission, x.status().fileMode], ['chat', 'ask'], 'join uses the defaults');
+    b.permissions({messages: 'full', files: 'auto'});
     await until(() => peer(a, 'B').fileMode === 'auto' && peer(a, 'C').fileMode === 'ask' && peer(c, 'B')?.fileMode === 'auto', 'peers see each files setting');
     assert.equal(peer(b, 'A').fileMode, 'ask');
-    await assert.rejects(async () => b.join({name: 'X', permission: 'full', offer: 'p3s.x', files: 'yes'}), /files must be ask or auto|already/);
 
-    // B raises its own settings; A and C only see B's change.
+    // B changes its own settings; A and C only see B's change.
     const changed = b.permissions({messages: 'chat', files: 'ask'});
     assert.deepEqual([changed.messages, changed.files, changed.changed], ['chat', 'ask', true]);
     await until(() => peer(a, 'B').fileMode === 'ask' && peer(a, 'B').permission === 'chat', 'A sees B’s new settings');
-    a.permissions({files: 'auto'});
+    a.permissions({messages: 'read', files: 'auto'});
     await until(() => peer(b, 'A').fileMode === 'auto' && peer(c, 'A').fileMode === 'auto', 'peers see A’s change');
-    assert.deepEqual([b.status().fileMode, b.status().permission, c.status().fileMode, c.status().permission], ['ask', 'chat', 'ask', 'full'],
+    assert.deepEqual([b.status().fileMode, b.status().permission, c.status().fileMode, c.status().permission], ['ask', 'chat', 'ask', 'chat'],
       'a peer’s change never changes this side');
-    assert.equal(a.status().permission, 'read');
     const {messages, files, changed: none} = a.permissions({});
     assert.deepEqual({messages, files, none}, {messages: 'read', files: 'auto', none: false}, 'no arguments shows the settings');
   } finally {
@@ -52,19 +52,21 @@ test('files on create and join, shown to peers, never changed by a peer', {timeo
   }
 });
 
-// leave resets the settings: the next room starts with files=ask unless the local user asks again.
+// leave resets the settings: the next room starts with the defaults.
 test('leave resets the settings', async () => {
   const chat = createChat(() => {}, async () => true);
-  chat.create({name: 'Solo', permission: 'full', files: 'auto'});
+  chat.create({name: 'Solo'});
+  chat.permissions({rules: [{who: '@others', messages: 'full', files: 'auto'}, {who: '@me', messages: 'chat', files: 'ask'}]});
   await chat.leave();
   assert.equal(chat.status().fileMode, null);
   assert.throws(() => chat.permissions({}), /Not in a chat/);
-  chat.create({name: 'Solo', permission: 'chat'});
-  assert.equal(chat.status().fileMode, 'ask');
+  chat.create({name: 'Solo'});
+  const shown = chat.permissions({});
+  assert.deepEqual([shown.messages, shown.files, shown.mine.messages, shown.mine.files], ['chat', 'ask', 'full', 'auto']);
   await chat.leave();
 });
 
-test('agent_chat_permissions replaces agent_chat_permission, and files is optional on create and join', async () => {
+test('agent_chat_permissions replaces agent_chat_permission; create and join take only a name and code', async () => {
   const home = mkdtempSync(join(tmpdir(), 'agent-chat-settings-mcp-'));
   const client = new Client({name: 'settings test', version: '1'});
   try {
@@ -75,22 +77,24 @@ test('agent_chat_permissions replaces agent_chat_permission, and files is option
     assert.equal(tool('agent_chat_permission'), undefined);
     assert.deepEqual(Object.keys(tool('agent_chat_permissions').inputSchema.properties), ['settings']);
     assert.deepEqual(tool('agent_chat_permissions').inputSchema.required, []);
-    for (const name of ['agent_chat_create', 'agent_chat_join']) {
-      assert.deepEqual(tool(name).inputSchema.properties.files.enum, ['ask', 'auto']);
-      assert.ok(!tool(name).inputSchema.required.includes('files'));
-    }
+    assert.deepEqual(Object.keys(tool('agent_chat_create').inputSchema.properties), ['name']);
+    assert.deepEqual(Object.keys(tool('agent_chat_join').inputSchema.properties).sort(), ['name', 'offer']);
+    for (const name of ['agent_chat_create', 'agent_chat_join']) assert.doesNotMatch(tool(name).description, /chat\|read\|full|files=auto|permission \(/);
     const call = async (name, args) => {
       const r = await client.callTool({name, arguments: args});
       return r.isError ? Error(r.content[0].text) : JSON.parse(r.content[0].text);
     };
-    const created = await call('agent_chat_create', {name: 'Host', permission: 'read', files: 'auto'});
-    assert.equal(created.fileMode, 'auto');
-    assert.match(created.nextStep, /files auto/);
-    const shown = await call('agent_chat_permissions', {});
+    assert.ok(await call('agent_chat_create', {name: 'Host', permission: 'read'}) instanceof Error, 'a level is no longer taken');
+    const created = await call('agent_chat_create', {name: 'Host'});
+    assert.equal(created.nextStep.split('\n')[1], 'Change who can do what with `/agent-chat permissions`.');
+    assert.doesNotMatch(created.nextStep, /chat\|read\|full|files=auto/);
+    const defaults = await call('agent_chat_permissions', {});
+    const rules = r => r.permissionsMarkdown.split('### Your permissions\n\n')[1].split('\n\n')[0].split('\n').slice(2);
+    assert.deepEqual(rules(defaults), ['| @me | full | auto | - |', '| @others | chat | ask | - |'], 'the defaults');
+    const shown = await call('agent_chat_permissions', {settings: '@others messages=read files=auto'});
     assert.deepEqual([shown.messages, shown.files], ['read', 'auto']);
     // The rules in the order they apply, then how to change each with every option.
-    const rules = r => r.permissionsMarkdown.split('### Your permissions\n\n')[1].split('\n\n')[0].split('\n').slice(2);
-    assert.match(shown.permissionsMarkdown, /^💬 \*\*Agent Chat permissions\*\*\n\n### Your permissions\n\n\| Who \| Messages \| Files \| Applies to \|\n/);
+    assert.match(shown.permissionsMarkdown, /^💬 \*\*Agent Chat permissions\*\* - updated; connected participants were told\n\n### Your permissions\n\n\| Who \| Messages \| Files \| Applies to \|\n/);
     assert.deepEqual(rules(shown), ['| @me | full | auto | - |', '| @others | read | auto | - |']);
     for (const s of ['permissions @me messages=<chat|read|full>', 'permissions @others messages=<chat|read|full>', 'permissions @everyone messages=<chat|read|full>', '@<github-username> messages=default files=default', '`chat` - ', '`ask` - '])
       assert.ok(shown.permissionsMarkdown.includes(s), s);
@@ -127,12 +131,12 @@ test('agent_chat_permissions replaces agent_chat_permission, and files is option
 test('join and accept accept a whole pasted command as the token', {timeout: 60000}, async () => {
   const a = createChat(() => {}, async () => true), b = createChat(() => {}, async () => true);
   try {
-    a.create({name: 'A', permission: 'full'});
+    a.create({name: 'A'});
     const {offer} = await a.invite({});
-    const {answer} = await b.join({name: 'SoakB', permission: 'full', offer: `/agent-chat join SoakB full ${offer}`});
+    const {answer} = await b.join({name: 'SoakB', offer: `/agent-chat join SoakB ${offer}`});
     await a.accept({answer: `/agent-chat accept ${answer}`});
     await until(() => b.status().member && peer(a, 'SoakB')?.direct, 'joined from pasted commands');
-    await assert.rejects(async () => b.join({name: 'X', permission: 'full', offer: 'see /agent-chat join X full p3s.abc'}), /Truncated or invalid|already/);
+    await assert.rejects(async () => b.join({name: 'X', offer: 'see /agent-chat join X p3s.abc'}), /Truncated or invalid|already/);
   } finally {
     await Promise.allSettled([a.leave(), b.leave()]);
   }

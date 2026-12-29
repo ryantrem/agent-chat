@@ -30,7 +30,7 @@ test('a gather queued behind another does not run once its link is cancelled', {
   const a = createChat(() => {}, async () => true);
   const slow = slowOffers(500);
   try {
-    await a.create({name: 'A', permission: 'full'});
+    await a.create({name: 'A'});
     const first = a.invite({}), second = a.invite({});
     a.cancel({invitation: '2'});
     await first;
@@ -47,7 +47,7 @@ test('a hung gather fails its link and releases the lock', {timeout: 30000}, asy
   const a = createChat(() => {}, async () => true);
   const slow = slowOffers(0, {hang: 1});
   try {
-    await a.create({name: 'A', permission: 'full'});
+    await a.create({name: 'A'});
     const started = Date.now();
     await assert.rejects(a.invite({}), /Direct negotiation failed/);
     assert.ok(Date.now() - started < 8000, 'failed at the gather limit');
@@ -66,12 +66,12 @@ test('a guest that gathers slowly still joins a four-member room', {timeout: 120
   const [a] = chats;
   const admit = async (guest, name) => {
     const {offer} = await a.invite({});
-    const {answer} = await guest.join({name, permission: 'full', offer});
+    const {answer} = await guest.join({name, offer});
     await a.accept({answer});
     await until(() => guest.status().member, `${name} joined`, 40000);
   };
   try {
-    await a.create({name: 'A', permission: 'full'});
+    await a.create({name: 'A'});
     for (const [i, name] of ['B', 'C', 'D'].entries()) await admit(chats[i + 1], name);
     // Each of E's three introduction offers takes 2 s, one at a time: 6 s of gathering in a 5 s window.
     const slow = slowOffers(2000);

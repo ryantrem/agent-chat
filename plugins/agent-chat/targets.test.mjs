@@ -9,10 +9,10 @@ const until = async (ok, what, ms = 30000) => { for (const end = Date.now() + ms
 
 async function room(names) {
   const chats = names.map(() => createChat(() => {}, async () => true));
-  await chats[0].create({name: names[0], permission: 'full'});
+  await chats[0].create({name: names[0]});
   for (const [i, guest] of chats.slice(1).entries()) {
     const {offer} = await chats[0].invite({});
-    const {answer} = await guest.join({name: names[i + 1], permission: 'full', offer});
+    const {answer} = await guest.join({name: names[i + 1], offer});
     await chats[0].accept({answer});
     await until(() => guest.status().member, `${names[i + 1]} joined`);
   }

@@ -22,9 +22,9 @@ test('worker-thread servers connect directly and exchange a message', {timeout: 
   }
   try {
     const a = await peer(), b = await peer();
-    await a('create', {name: 'Alpha', permission: 'full'});
+    await a('create', {name: 'Alpha'});
     const {offer} = await a('invite');
-    const {answer} = await b('join', {name: 'Bravo', offer, permission: 'full'});
+    const {answer} = await b('join', {name: 'Bravo', offer});
     await a('accept', {answer});
     for (let i = 0; i < 150 && !(await b('status')).member; i++) await sleep(200);
     assert.equal((await b('status')).member, true);

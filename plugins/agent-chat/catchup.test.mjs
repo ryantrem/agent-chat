@@ -13,7 +13,7 @@ const { createChat } = await import('./chat.mjs');
 async function admit(inviter, name) {
   const guest = createChat(() => {}, async () => true);
   const {offer} = await inviter.invite({});
-  const {answer} = await guest.join({name, permission: 'full', offer});
+  const {answer} = await guest.join({name, offer});
   await inviter.accept({answer});
   await until(() => guest.status().member, `${name} joined`, 30000);
   return guest;
@@ -64,7 +64,7 @@ test('the same name admitted in both halves of a split room is told apart the sa
     // Within each half the other half's names stay taken.
     const taker = createChat(() => {}, async () => true);
     const {offer} = await b.invite({});
-    await assert.rejects(async () => taker.join({name: 'C', permission: 'full', offer}), /in use by a connected participant/);
+    await assert.rejects(async () => taker.join({name: 'C', offer}), /in use by a connected participant/);
     await b.cancel({});
     net.restore();
     await until(() => chats.every(x => direct(x).length === 5), 'one room of six', 90000);

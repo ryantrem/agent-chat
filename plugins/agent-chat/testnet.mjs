@@ -29,15 +29,21 @@ export async function room(names, notify = () => {}) {
   const { createChat } = await import('./chat.mjs');
   const chats = names.map((n, i) => createChat(i ? () => {} : notify, async () => true));
   const [a] = chats;
-  await a.create({name: names[0], permission: 'full'});
-  for (const [i, guest] of chats.entries()) {
-    if (!i) continue;
-    const {offer} = await a.invite({});
-    const {answer} = await guest.join({name: names[i], permission: 'full', offer});
-    await a.accept({answer});
-    await until(() => guest.status().member, `${names[i]} joined`, 30000);
+  // On failure the chats are left here, since the caller never gets them (open links would keep the test running).
+  try {
+    await a.create({name: names[0]});
+    for (const [i, guest] of chats.entries()) {
+      if (!i) continue;
+      const {offer} = await a.invite({});
+      const {answer} = await guest.join({name: names[i], offer});
+      await a.accept({answer});
+      await until(() => guest.status().member, `${names[i]} joined`, 60000);
+    }
+    await until(() => chats.every(c => c.status().peers.filter(p => p.member && p.direct).length === names.length - 1), 'everyone connected', 30000);
+  } catch (e) {
+    await Promise.allSettled(chats.map(c => c.leave()));
+    throw e;
   }
-  await until(() => chats.every(c => c.status().peers.filter(p => p.member && p.direct).length === names.length - 1), 'everyone connected', 30000);
   return chats;
 }
 // 'reconnecting' is a dropped link being resumed, not a brief disconnect the old connection may still recover from.

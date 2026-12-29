@@ -25,9 +25,9 @@ test('a long outage: retries stay silent, a wake reconnects at once, and only th
   };
   const peer = () => a.status().peers.find(p => p.name === 'B');
   try {
-    await a.create({name: 'A', permission: 'full'});
+    await a.create({name: 'A'});
     const {offer} = await a.invite({});
-    const {answer} = await b.join({name: 'B', permission: 'full', offer});
+    const {answer} = await b.join({name: 'B', offer});
     await a.accept({answer});
     await until(() => b.status().member && peer()?.direct, 'B joined');
     await a.read({});
