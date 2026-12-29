@@ -1411,7 +1411,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       const others = live().map(l => l.name);
       event({status: 'You joined', others, permission, fileMode, announcement: joinedText(live())});
     } else {
-      event({peer: a.guest, name: a.guestName, status: 'direct connection open', joined: a.guestName, ...(rejoined && {rejoined}), ...guestText(find(a.guest))});
+      event({peer: a.guest, name: a.guestName, status: 'direct connection open', joined: a.guestName, ...(rejoined && {rejoined}), ...guestText(find(a.guest)),
+        announcement: `💬 ${a.guestName} ${rejoined ? 'rejoined' : 'joined'} the chat.`});
     }
     for (const l of admitted) {
       for (const raw of l.early ?? []) receive(l, raw);
@@ -1643,7 +1644,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       // A member first linked through catch-up is announced once its settings are known.
       const news = l.member && l.announce;
       l.announce = undefined;
-      if (news === 'joined') event({peer: l.peer, name: l.name, status: 'direct connection open', joined: l.name});
+      if (news === 'joined') event({peer: l.peer, name: l.name, status: 'direct connection open', joined: l.name, announcement: `💬 ${l.name} joined the chat.`});
       if (news === 'reconnected') event({peer: l.peer, name: l.name, status: 'Reconnected', announcement: `💬 ${l.name} reconnected.`});
       if (l.member) l.greeted = true;
     }
@@ -1680,7 +1681,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       check(l.member && l.streaming);
       files.control(l, m);
     } else if (m.kind === 'file') {
-      event({...sender, status: 'File not received. Both participants must update Agent Chat.'});
+      event({...sender, status: 'File not received. Both participants must update Agent Chat.',
+        announcement: `💬 A file from ${l.name} was not received: both participants must update Agent Chat.`});
       close(l);
     } else signal(l, m);
   }

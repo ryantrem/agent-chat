@@ -85,6 +85,7 @@ test('an unadmitted join reports failure, is not membership and can be retried w
     const wakeSteps = [];
     await until(async () => (wakeSteps.push((await call(host, 'read')).nextStep), host.events.some(e => e.status === 'direct connection open' && e.joined === 'Guest')), 'inviter direct connection event');
     assert.ok(!wakeSteps.some(step => step?.includes('joined the chat')), JSON.stringify(wakeSteps));
+    assert.equal(host.events.find(e => e.joined === 'Guest').announcement, undefined, 'the accepter already saw it after accept');
     // Members already in the chat see only the new member's row and the rule that covers it.
     assert.deepEqual(sections(hostNotice), [], hostNotice);
     assert.match(hostNotice, /^💬 Guest joined the chat\.\n\n\| Participant \|[^\n]*\n[^\n]*\n\| \*\*Guest\*\* \| unverified \| - \| - \| chat \| ask \| [^\n]*\n\nYou handle its messages with the @others rule: chat, files ask\.\n\nSend a message:\n`\/agent-chat message @"Guest" Hello`/, hostNotice);
@@ -97,6 +98,16 @@ test('an unadmitted join reports failure, is not membership and can be retried w
     await call(host, 'cancel', {invitation: stale.invitation}).catch(() => {});
     await call(guest, 'read');
     assert.ok(!guest.events.some(e => /Replaced/.test(e.status ?? '')), 'Replacing a pending join is silent');
+
+    // A member that did not accept gets the notice on the join event itself, not only in nextStep.
+    const third = await peer();
+    const invite3 = await call(host, 'invite');
+    const join3 = await call(third, 'join', {name: 'Third', offer: invite3.offer});
+    await call(host, 'accept', {answer: join3.answer});
+    await until(async () => (await call(third, 'status')).member, 'third admission');
+    await until(async () => (await call(guest, 'read'), guest.events.some(e => e.joined === 'Third')), 'guest join event');
+    const notice = guest.events.find(e => e.joined === 'Third').announcement ?? '';
+    assert.match(notice, /^💬 Third joined the chat\.\n\n\| Participant \|[^\n]*\n[^\n]*\n\| \*\*Third\*\* \| unverified \|[^\n]*\n\nYou handle its messages with the @others rule: chat, files ask\.\n\nSend a message:\n`\/agent-chat message @"Third" Hello`/, notice);
 
     // A real member still cannot join another chat.
     const other = await peer();

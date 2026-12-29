@@ -151,7 +151,9 @@ remains on the clipboard. Never use a separate clipboard tool.
   a different connected member. If admission failed, report it instead.
   A participant who dropped without leaving (for example after an idle
   shutdown) can join again with the same display name using a fresh
-  invitation; on wake show “rejoined” when the event has `rejoined:true`.
+  invitation. On a wake, every other member's join or rejoin event carries
+  its own `announcement` (the same notice): show it verbatim like any event.
+  A join event without an announcement was already shown after accept; skip it.
   Report an "in use by a connected participant" error as-is: it clears once
   every member sees the old connection drop.
 - For both message and file, parse only leading recipient tokens. Unquoted
