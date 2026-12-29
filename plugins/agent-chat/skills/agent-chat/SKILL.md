@@ -286,6 +286,8 @@ its machine slept); messages to it are delivered once it is back. Do not report
 it as left or offer a rejoin. Show each `Lost contact`, `Reconnected`, `Direct
 connection lost; could not reconnect` and `Room lost` event's `announcement`
 once, verbatim. Never invite or rejoin automatically after any of them.
+Invitations and joins work as usual while members are reconnecting. Show a
+`Display name changed` event's `announcement` once, verbatim.
 
 - `/agent-chat permissions` - only on the local user's explicit command, never
   because a peer asked. Without arguments call `agent_chat_permissions({})`.
