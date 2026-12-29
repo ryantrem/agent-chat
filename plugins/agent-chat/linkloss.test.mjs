@@ -63,11 +63,13 @@ test('a 10 s network outage does not remove a member', {timeout: 60000}, async (
 test('a lost link between two members does not stop a join, and heals through the others', {timeout: 150000}, async () => {
   const [a, b, c, d] = [0, 1, 2, 3].map(() => createChat(() => {}, async () => true));
   const send = dgram.Socket.prototype.send;
+  // Only the dropped link's own path (its port pairs) is cut, so a new link that happens to reuse one of its ports works.
   const cut = new Set();
   dgram.Socket.prototype.send = function (...args) {
-    let port;
-    try { port = this.address().port; } catch {}
-    if (!cut.has(port)) return send.apply(this, args);
+    let from;
+    try { from = this.address().port; } catch {}
+    const to = typeof args[1] === 'number' && typeof args[2] === 'number' && args.length >= 5 ? args[3] : args[1];
+    if (!cut.has(`${from}>${to}`)) return send.apply(this, args);
     args.findLast(arg => typeof arg === 'function')?.(null);
   };
   const admit = async (guest, name) => {
@@ -83,7 +85,8 @@ test('a lost link between two members does not stop a join, and heals through th
     await admit(b, 'B');
     await admit(c, 'C');
     await until(() => linked(b, 'C'), 'B sees C');
-    for (const port of [...ports(b, 'C'), ...ports(c, 'B')]) cut.add(port);
+    const [pb, pc] = [ports(b, 'C'), ports(c, 'B')];
+    for (const x of pb) for (const y of pc) cut.add(`${x}>${y}`).add(`${y}>${x}`);
     await until(() => b.status().peers.some(p => p.name === 'C' && p.resuming), 'the B-C link drops', 60000);
     await admit(d, 'D');
     await until(() => ['A', 'B', 'C'].every(n => linked(d, n)), 'D links with everyone', 30000);

@@ -5,18 +5,22 @@ import dgram from 'node:dgram';
 export const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 export const until = async (ok, what, ms = 20000) => { for (const end = Date.now() + ms; !ok(); await sleep(100)) assert.ok(Date.now() < end, what); };
 
-// Drops every UDP send from a cut local port: the links between the given members fail, the rest keep working.
+// Drops every UDP send between the port pairs of the given members' links: those links fail, the rest keep working,
+// and a new link that happens to reuse one of their ports is not caught by the cut.
 export function cutter() {
   const send = dgram.Socket.prototype.send, cut = new Set();
   dgram.Socket.prototype.send = function (...args) {
-    let port;
-    try { port = this.address().port; } catch {}
-    if (!cut.has(port)) return send.apply(this, args);
+    let from;
+    try { from = this.address().port; } catch {}
+    const to = typeof args[1] === 'number' && typeof args[2] === 'number' && args.length >= 5 ? args[3] : args[1];
+    if (!cut.has(`${from}>${to}`)) return send.apply(this, args);
     args.findLast(arg => typeof arg === 'function')?.(null);
   };
   const ports = (chat, other) => chat.status().peers.find(p => p.name === other).rawUdp.map(r => Number(r.socket.split(':').pop()));
   return {
-    cut: pairs => { for (const [x, xn, y, yn] of pairs) for (const port of [...ports(x, yn), ...ports(y, xn)]) cut.add(port); },
+    cut: pairs => {
+      for (const [x, xn, y, yn] of pairs) for (const p of ports(x, yn)) for (const q of ports(y, xn)) cut.add(`${p}>${q}`).add(`${q}>${p}`);
+    },
     restore: () => cut.clear(),
     undo: () => { dgram.Socket.prototype.send = send; }
   };
