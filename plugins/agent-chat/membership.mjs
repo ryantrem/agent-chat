@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const current = root => join(root, 'agent-chat-membership-v1.json');
@@ -122,18 +122,33 @@ export const readLost = root => readRecord(lost(root));
 // Claims a membership left by a process that no longer runs, so only one concurrently starting
 // instance reports the loss. An exclusive lock file serializes claims: concurrent renames of
 // the same file can both succeed on Windows.
-export async function claimLostMembership(root, alive = processAlive, pid = process.pid) {
+// A claim takes milliseconds, so an older lock was left by a stopped process even if its process ID now
+// belongs to another running one.
+const CLAIM_STALE_MS = 30000;
+export async function claimLostMembership(root, alive = processAlive, pid = process.pid, now = Date.now) {
   const lock = join(root, 'agent-chat-membership-claim.lock');
+  // The holder of a lock left by a stopped process. An empty lock is still being written; this process's own
+  // claim is never stale.
+  async function stale() {
+    const holder = Number(await readFile(lock, 'utf8').catch(() => ''));
+    if (!Number.isInteger(holder) || holder <= 0 || holder === pid) return;
+    const age = await stat(lock).then(s => now() - s.mtimeMs, () => undefined);
+    if (age !== undefined && (age > CLAIM_STALE_MS || !alive(holder))) return holder;
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     const record = await readRecord(current(root));
-    if (!record || (record.pid !== undefined && alive(record.pid))) return;
+    if (!record || (record.pid !== undefined && alive(record.pid))) {
+      // A process stopped after claiming but before removing its lock: nothing is left to claim, so clear it here.
+      const holder = await stale();
+      if (holder) await breakStaleLock(root, holder, lock);
+      return;
+    }
     let file;
     try { file = await open(lock, 'wx', 0o600); }
     catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      const holder = Number(await readFile(lock, 'utf8').catch(() => ''));
-      // An empty lock is still being written; this process's own claim is never stale.
-      if (!Number.isInteger(holder) || holder <= 0 || holder === pid || alive(holder)) return;
+      const holder = await stale();
+      if (!holder) return;
       await breakStaleLock(root, holder, lock);
       continue;
     }

@@ -27,6 +27,21 @@ test('a claim lock left by a stopped process does not block the claim', () => wi
   assert.deepEqual(await readdir(root), ['agent-chat-membership-lost-v1.json']);
 }));
 
+// resume.test.mjs: an instance killed after claiming but before removing its lock left it there for good, and a
+// later process with the same ID would have skipped the next claim.
+test('a claim lock left after the claim is cleared, and an old one does not block a claim', () => withRoot(async root => {
+  const lock = join(root, 'agent-chat-membership-claim.lock');
+  await writeFile(lock, '999998');
+  assert.equal(await claimLostMembership(root, dead), undefined);
+  assert.deepEqual(await readdir(root), [], 'nothing to claim, and the stopped holder’s lock is gone');
+  await recordMembership(root, {name: 'A', others: []}, 999999);
+  await writeFile(lock, '777');
+  const running = pid => pid === 777;
+  assert.equal(await claimLostMembership(root, running), undefined, 'a recent lock of a running process is respected');
+  assert.equal((await claimLostMembership(root, running, process.pid, () => Date.now() + 31000))?.name, 'A', 'an old lock is not');
+  assert.deepEqual(await readdir(root), ['agent-chat-membership-lost-v1.json']);
+}));
+
 test('no notice after an explicit leave or while the recording process still runs', () => withRoot(async root => {
   await recordMembership(root, {name: 'A', others: []}, 999999);
   await clearMembership(root);
