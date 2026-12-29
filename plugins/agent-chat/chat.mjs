@@ -553,7 +553,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         if (me < rec.peer) { rec.gen = (rec.gen ?? 0) + 1; saveNow(); }
         const {pc, dc} = await attempt({ports: [own ? port : port + 1, next ? port + 1 : port],
           me, peer: rec.peer, mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen ?? 0, certificate,
-          wait: Math.min(rec.deadline - Date.now(), me < rec.peer ? 5000 : 12000), signal: rec.abort.signal,
+          wait: Math.min(rec.deadline - Date.now(), me < rec.peer ? 5000 : 12000), latest: rec.deadline, signal: rec.abort.signal,
           onGeneration: g => { rec.gen = g; saveNow(); }});
         if (away.get(rec.peer) === rec) return adopt(rec, pc, dc);
         return void await pc.close().catch(() => {});

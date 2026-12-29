@@ -92,10 +92,15 @@ export const ownChecks = ufrag => msg => String(msg.getAttributeValue('USERNAME'
 // So a generation that might be live on either side is saved on both, and every later attempt uses a newer one.
 // Up to this many generations ahead are taken up; the offering side uses one per attempt, a few seconds each.
 const AHEAD = 1000;
+// How long the answering side keeps an attempt open after taking up a newer generation: the offering side's
+// attempt (5 s) that just started. Their attempts start at unrelated times, so without this the answering side's
+// own deadline could end it halfway and cost the next attempt too (test log: 21 s to reconnect after a restart).
+const FOLLOW_MS = 6000;
 // `gen` is the offering side's generation for this attempt, or the newest the answering side has taken up.
+// `latest` is when the whole resume ends, which extending an attempt never passes.
 // `ports` is the range to bind in, which the caller holds. Only the offering side can use a port other than the
 // agreed one: the answering side sends nothing until a check reaches it there.
-export async function attempt({me, peer, mine, theirs, seen, gen, certificate, wait, signal, onGeneration, ports = [mine.port, mine.port]}) {
+export async function attempt({me, peer, mine, theirs, seen, gen, certificate, wait, latest = Infinity, signal, onGeneration, ports = [mine.port, mine.port]}) {
   const offerer = me < peer;
   let local = offerer ? credentialsAt(mine.seed, gen) : placeholder(), remote = offerer ? credentialsAt(theirs.seed, gen) : placeholder();
   let current = offerer ? gen : undefined, settled = false, newer;
@@ -103,7 +108,9 @@ export async function attempt({me, peer, mine, theirs, seen, gen, certificate, w
   const range = [1024, 65535];
   const pc = new RTCPeerConnection({iceServers: [], iceUseDefaultStunServer: false, iceUseTcp: false,
     iceGatheringCompletion: 'blocking', icePortRange: range, certificates: [certificate],
-    iceIncomingCheckTimeout: Math.max(1, Math.ceil(wait / 1000)), maxMessageSize: 32768,
+    // werift also fails ICE this long after its own checks fail. The answering side's checks fail early (the offering
+    // side may not listen yet), so it gets the whole resume window and the attempt's deadline below ends it instead.
+    iceIncomingCheckTimeout: Math.max(1, Math.ceil((offerer || latest === Infinity ? wait : latest - Date.now()) / 1000)), maxMessageSize: 32768,
     iceFilterStunResponse: msg => ownChecks(() => local.ufrag)(msg) || (!offerer && !settled && follow(msg))});
   range.splice(0, 2, ...ports);
   const credentials = () => { const ice = iceOf(pc); ice.localUsername = local.ufrag; ice.localPassword = local.pwd; };
@@ -126,6 +133,8 @@ export async function attempt({me, peer, mine, theirs, seen, gen, certificate, w
     ice.remoteUsername = remote.ufrag;
     ice.remotePassword = remote.pwd;
     for (const p of ice.protocols ?? []) if (p.localCandidate) p.localCandidate.ufrag = local.ufrag;
+    const until = Math.min(latest, Date.now() + FOLLOW_MS);
+    if (until > endsAt) { endsAt = until; arm(); }
     return true;
   }
   function expect() {
@@ -134,9 +143,14 @@ export async function attempt({me, peer, mine, theirs, seen, gen, certificate, w
     for (let g = gen + 1; g <= gen + AHEAD; g++) { const c = credentialsAt(mine.seed, g); ice.userHistory[c.ufrag] = c.pwd; }
   }
   // The whole attempt, including binding the port and setting descriptions, ends by the deadline.
-  let expire, stage = 'bind';
-  const expired = new Promise((_, reject) => { expire = setTimeout(() => reject(Error('Resume attempt timed out')), wait); });
+  let expire, stage = 'bind', fail, endsAt = Date.now() + wait;
+  const expired = new Promise((_, reject) => { fail = reject; });
   expired.catch(() => {});
+  function arm() {
+    clearTimeout(expire);
+    expire = setTimeout(() => fail(Error('Resume attempt timed out')), Math.max(0, endsAt - Date.now()));
+  }
+  arm();
   try {
     return await Promise.race([expired, connect()]);
   } catch (e) {

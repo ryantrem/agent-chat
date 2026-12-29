@@ -45,6 +45,24 @@ test('the answering side takes up a newer generation in place and connects', {ti
   await Promise.all([offering.pc.close(), answered.pc.close()]);
 });
 
+// Test log (restart.test.mjs, 21 s to reconnect): the answering side's own deadline ended its attempt just after it
+// took up the offering side's new generation, cutting that attempt off too. Taking one up keeps it open for that.
+test('taking up a newer generation keeps the answering attempt open for the offering side’s attempt', {timeout: 30000}, async () => {
+  const certA = await newCertificate(), certB = await newCertificate();
+  const free = await Promise.all([open(), open()]);
+  const [a, b] = free.map(s => side(s.address().port));
+  await Promise.all(free.map(shut));
+  const answering = attempt({me: 'b', peer: 'a', mine: b, theirs: ticket(a, certA), gen: 0, certificate: certB, wait: 1500,
+    latest: Date.now() + 20000, onGeneration: () => {}});
+  answering.catch(() => {});
+  // The offering side's attempt starts just before the answering side's own deadline.
+  await new Promise(resolve => setTimeout(resolve, 1300));
+  const offering = await attempt({me: 'a', peer: 'b', mine: a, theirs: ticket(b, certB), gen: 1, certificate: certA, wait: 5000});
+  const answered = await answering;
+  assert.equal(answered.gen, 1);
+  await Promise.all([offering.pc.close(), answered.pc.close()]);
+});
+
 // It used to listen for its whole wait (12 s in a chat) without a socket, while the offering side gave up.
 test('an attempt whose port is taken fails at once instead of waiting without a socket', async () => {
   const certA = await newCertificate(), certB = await newCertificate();
