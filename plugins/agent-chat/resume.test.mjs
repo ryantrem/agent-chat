@@ -338,8 +338,10 @@ async function threeWay({hangJoinWake, hold}) {
   const root = join(home, '.copilot', 'session-state', id);
   const env = {...process.env, HOME: home, USERPROFILE: home, FAKE_ROOT: root, FAKE_SESSION_ID: id,
     AGENT_CHAT_LAN_ONLY: '1', AGENT_CHAT_UPNP: '0', AGENT_CHAT_UDP_PORTS: '',
-    // Timeout shorter than the recheck, as in production (15 s vs 30 s).
-    AGENT_CHAT_WAKE_TIMEOUT_MS: hold ? '500' : '1000', AGENT_CHAT_WAKE_RECHECK_MS: hold || hangJoinWake ? '1000' : '600000',
+    // Timeout shorter than the recheck, as in production (15 s vs 30 s). Short ones only where the variant tests
+    // them: with no recheck here, a 1 s limit failed the base variant on a busy machine (a status check, normally
+    // a few ms, took over 1 s during a full test run).
+    AGENT_CHAT_WAKE_TIMEOUT_MS: hold ? '500' : hangJoinWake ? '1000' : '15000', AGENT_CHAT_WAKE_RECHECK_MS: hold || hangJoinWake ? '1000' : '600000',
     AGENT_CHAT_WAKE_REPLACE_MS: hangJoinWake ? '2000' : '600000'};
   let child;
   const guests = [];
