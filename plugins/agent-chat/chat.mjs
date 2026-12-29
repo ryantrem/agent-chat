@@ -1,8 +1,8 @@
 import { CandidatePairState, RTCPeerConnection } from 'werift';
 import { VERSION, validVersion } from './version.mjs';
 import { dataRoot } from './datadir.mjs';
-import { randomUUID, createHash } from 'node:crypto';
-import { homedir } from 'node:os';
+import { X509Certificate, createHash, randomUUID, sign, verify } from 'node:crypto';
+import { homedir, networkInterfaces } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { constants, lstatSync } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
@@ -13,7 +13,8 @@ import { PORTS_ENV, claimRandom, configuredPorts, holdPort, serialize } from './
 import { transfers } from './transfers.mjs';
 import { LOGIN_EXPECTED } from './permissionsyntax.mjs';
 import { sameLogin, validLogin, validStatement, noIdentity } from './identity.mjs';
-import { STATE_FILE, attempt, clearState, fingerprintOf, iceOf, identity, observed, validSeen, writeFailure, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
+import { clockTime, configuredSchedule, duration, nextWindow, watchWake } from './reconnect.mjs';
+import { STATE_FILE, attempt, candidateLine, clearState, fingerprintOf, iceOf, identity, observed, validSeen, writeFailure, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
 
 const root = dataRoot();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -28,11 +29,17 @@ const queueWindow = testTiming?.[2] || 6 * negotiation + 15000;
 // offers to existing members one at a time, so each admission window grows by this per extra member.
 const gatherLimit = testTiming?.[3] || 10000;
 const meshBudget = count => gatherLimit * Math.max(0, count - 2);
-// How long a member whose link dropped (or this restarted process) keeps trying to resume before the member is
-// treated as gone, and how long a link stays disconnected before resuming starts. Tests may shorten both:
-// AGENT_CHAT_TEST_RESUME_MS="window,disconnected".
+// How long a member whose link dropped keeps being retried before it is given up (a night's sleep or a home
+// network outage is shorter), and how long a link stays disconnected before resuming starts. Tests may shorten
+// both: AGENT_CHAT_TEST_RESUME_MS="window,disconnected". When to retry within the window: reconnect.mjs.
 const [testResume, testDisconnected] = process.env.AGENT_CHAT_TEST_RESUME_MS?.split(',').map(Number) ?? [];
-const resumeWindow = testResume || 120000;
+const resumeWindow = testResume || 24 * 3600000;
+const schedule = configuredSchedule();
+// Whether "Lost contact" starts a model turn (open decision): otherwise it waits for the next read. "Reconnected"
+// and "Gave up" always do.
+const LOST_CONTACT_WAKES = false;
+// Test only: resume from relayed addresses alone, as after an IP change (see AGENT_CHAT_TEST_UNREACHABLE_TICKET).
+const testNoSeen = process.env.AGENT_CHAT_TEST_UNREACHABLE_TICKET === '2';
 const disconnectedDelay = testDisconnected || 4000;
 const OUTBOX = 200;
 function validity(deadline) {
@@ -324,7 +331,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   // What this agent tells a peer: how it handles that peer's messages, and its proof (null withdraws it).
   function hello(l) {
     const rule = ruleFor(l);
-    return {kind: 'stream-v1', tx: randomUUID(), reclaim: true, permission: rule.messages, files: rule.files, version: VERSION,
+    return {kind: 'stream-v1', tx: randomUUID(), reclaim: true, relay: 1, permission: rule.messages, files: rule.files, version: VERSION,
       identity: (ident.enabled && statement) || null, ...(isMine(ownerOf(l)) && {about})};
   }
   function greet(only) {
@@ -469,7 +476,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   // Everything needed to resume this room after the process is killed: identity, roster, each link's agreed
   // resume identities, sequence numbers with unacknowledged messages, and the unread inbox.
   const linkState = l => ({peer: l.peer, name: l.name, permission: l.permission, fileMode: l.fileMode, version: l.version, streaming: l.streaming, who: l.who, about: l.about,
-    reclaim: l.reclaim, mine: l.mine, theirs: l.theirs, seen: observed(l.pc) ?? l.seen, gen: l.gen ?? 0, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? []});
+    reclaim: l.reclaim, relay: l.relay, mine: l.mine, theirs: l.theirs, seen: observed(l.pc) ?? l.seen, gen: l.gen ?? 0, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? [],
+    ...(l.lostAt && {lostAt: l.lostAt, lost: !!l.lost})});
   function saveNow() {
     clearTimeout(saveTimer);
     saveTimer = undefined;
@@ -485,12 +493,14 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   function persist() {
     if (stateDir && saveTimer === undefined) saveTimer = setTimeout(saveNow, 25);
   }
+  // Unread events that start a model turn; a quiet one waits for the next read.
+  const waking = () => inbox.filter(e => !e.quiet).length;
   function event(data) {
     persist();
     pruneOwners();
     if (inbox.length === 100) { inbox.shift(); dropped++; }
     inbox.push(data);
-    if (inbox.length === 1) notify();
+    if (!data.quiet && waking() === 1) notify();
     if (typeof data.text === 'string') notify('text-ready');
   }
   // A join that fails before the inviter applies the guest's answer has no channel to the guest, which keeps
@@ -510,7 +520,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     if (admission) abort('Peer disconnected during admission; retry with a fresh invitation');
     // The port stays held for the whole resume, so no new link can take it while its sockets are closed. Any UPnP
     // mapping is kept for the resume and expires with its lease.
-    const rec = {...linkState(l), holds: l.holds ?? new Map(), deadline: Date.now() + resumeWindow, abort: new AbortController()};
+    const lostAt = Date.now();
+    const rec = {...linkState(l), lostAt, holds: l.holds ?? new Map(), deadline: lostAt + resumeWindow, abort: new AbortController()};
     const closed = (async () => {
       await hold(rec, rec.mine.port);
       try { l.dc?.close(); } catch {}
@@ -518,7 +529,32 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     })();
     away.set(rec.peer, rec);
     persist();
+    syncWatch();
     void resumeLoop(rec, closed);
+  }
+  // A wake from sleep or a network change: whoever dropped may be reachable now, so try at once.
+  const wakeWatch = watchWake(reason => {
+    if (!away.size) return;
+    console.error(`Agent Chat: ${reason}; retrying ${away.size} dropped link(s) now`);
+    for (const rec of away.values()) kick(rec);
+  });
+  // Also lets a queued join go ahead (or fail at once) when a member comes back or is given up.
+  const syncWatch = () => { if (away.size) wakeWatch.start(); else wakeWatch.stop(); queueMicrotask(pump); };
+  // Starts the dense retries again and ends a wait for the next slot. After a wake the other side is also told
+  // at once (a relayed call), however recently it was called.
+  function kick(rec, woke = true) {
+    rec.denseFrom = Date.now();
+    if (woke) rec.calledAt = undefined;
+    rec.wake?.();
+  }
+  // Waits until the next try, or until kicked or aborted.
+  function pause(rec, ms) {
+    return new Promise(resolve => {
+      const done = () => { clearTimeout(timer); rec.abort.signal.removeEventListener('abort', done); if (rec.wake === done) rec.wake = undefined; resolve(); };
+      const timer = setTimeout(done, Math.max(0, ms));
+      rec.wake = done;
+      rec.abort.signal.addEventListener('abort', done);
+    });
   }
   // Each attempt is bounded, so if both sides' checks were lost (an outage rather than a restart) both send fresh
   // ones; the answering side waits longer, so the offering side's retries land while it listens.
@@ -544,7 +580,21 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     let tries = 0, last;
     // Closing a connection whose peer is gone can stall; its port is retried after at most a few seconds.
     await Promise.race([after, new Promise(resolve => setTimeout(resolve, 3000))]);
-    while (away.get(rec.peer) === rec && !rec.abort.signal.aborted && rec.deadline > Date.now()) {
+    while (away.get(rec.peer) === rec && !rec.abort.signal.aborted) {
+      const w = nextWindow(schedule, {lostAt: rec.lostAt, denseFrom: rec.denseFrom, now: Date.now(), end: rec.deadline});
+      if (!w) break;
+      // A queued join waited only for the first minutes.
+      if (!w.dense && !rec.joinsFreed) { rec.joinsFreed = true; queueMicrotask(pump); }
+      lostContact(rec);
+      rec.nextTry = w.at;
+      if (w.at > Date.now()) { await pause(rec, w.at - Date.now()); continue; }
+      if (rec.window !== w.until) {
+        rec.window = w.until;
+        call(rec);
+        renewMapping(rec);
+      }
+      // Too little of the slot is left for an attempt.
+      if (w.until - Date.now() < 1000) { await pause(rec, w.until - Date.now()); continue; }
       try {
         const port = rec.mine.port, own = await hold(rec, port), next = me < rec.peer && await hold(rec, port + 1);
         if (!own && !next) throw Error('Resume port is held by another link');
@@ -552,8 +602,10 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         // The offering side saves each generation before its checks can use it (see attempt in resume.mjs).
         if (me < rec.peer) { rec.gen = (rec.gen ?? 0) + 1; saveNow(); }
         const {pc, dc} = await attempt({ports: [own ? port : port + 1, next ? port + 1 : port],
-          me, peer: rec.peer, mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen ?? 0, certificate,
-          wait: Math.min(rec.deadline - Date.now(), me < rec.peer ? 5000 : 12000), latest: rec.deadline, signal: rec.abort.signal,
+          me, peer: rec.peer, mine: rec.mine, seen: testNoSeen ? undefined : rec.seen, gen: rec.gen ?? 0, certificate,
+          // Addresses relayed by another member come first: the saved ones may be from before an IP change.
+          theirs: rec.fresh ? {...rec.theirs, candidates: [...new Set([...rec.fresh, ...rec.theirs.candidates])]} : rec.theirs,
+          wait: Math.min(w.until - Date.now(), me < rec.peer ? 5000 : 12000), latest: w.until, signal: rec.abort.signal,
           onGeneration: g => { rec.gen = g; saveNow(); }});
         if (away.get(rec.peer) === rec) return adopt(rec, pc, dc);
         return void await pc.close().catch(() => {});
@@ -569,6 +621,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     }
     if (away.get(rec.peer) !== rec) return;
     away.delete(rec.peer);
+    syncWatch();
     proveOnceResumed();
     persist();
     lastResumeFailure = {at: new Date().toISOString(), peer: rec.name, attempts: tries, seconds: Math.round((Date.now() - started) / 1000),
@@ -576,10 +629,13 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     console.error(`Agent Chat could not resume the link to ${rec.name}: ${JSON.stringify(lastResumeFailure)}`);
     if (stateDir) writeFailure(stateDir, lastResumeFailure);
     if (!member) return;
-    event({peer: rec.peer, name: rec.name, status: 'Direct connection lost; could not reconnect'});
+    const alone = !live().length && !away.size;
+    event({peer: rec.peer, name: rec.name, status: 'Direct connection lost; could not reconnect',
+      // When no one is left, the room-lost notice below says how to rejoin.
+      ...(!alone && {announcement: `💬 Gave up on ${rec.name} after ${duration(rec.deadline - rec.lostAt)}. To bring them back, run \`/agent-chat invite\` and send them the code.`})});
     unreachable.add(rec.name);
     // No one is left to talk to, and no one can reach this chat to readmit it: leave, and say how to rejoin.
-    if (!live().length && !away.size) {
+    if (alone) {
       const restarted = !!restoring, names = restoring ?? [...unreachable];
       const lostName = name;
       reset();
@@ -587,17 +643,99 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     }
     queueMicrotask(pump);
   }
+  // Said once, after the first minutes of trying. Quiet by default: a sleeping laptop is not news until it's back.
+  function lostContact(rec) {
+    if (rec.lost || !member || Date.now() - rec.lostAt < schedule.dense || rec.deadline - rec.lostAt <= schedule.dense) return;
+    rec.lost = true;
+    persist();
+    event({peer: rec.peer, name: rec.name, status: 'Lost contact', ...(!LOST_CONTACT_WAKES && {quiet: true}),
+      announcement: `💬 Lost contact with ${rec.name}. Agent Chat will keep trying for ${duration(rec.deadline - rec.lostAt)}; no new invitation is needed.`});
+  }
+  // A UPnP mapping for the resume port lasts 15 minutes, so during a long outage it is added again in each slot.
+  function renewMapping(rec) {
+    if (Date.now() - rec.lostAt < 600000) return;
+    const port = rec.mine.port;
+    const srflx = rec.mine.candidates.map(c => c.split(' ')).filter(f => f[7] === 'srflx' && Number(f[11]) === port)
+      .map(f => ({type: 'srflx', transport: 'udp', host: f[4], port: Number(f[5]), relatedAddress: f[9], relatedPort: port}));
+    if (srflx.length) void mapReflexive(srflx, {renew: true}).catch(() => {});
+  }
+  // Layer 2a: a member reachable from both sides passes a signed call on, so both try at once, with the caller's
+  // current addresses. Nothing else is relayed and no server is involved; only members that say they support it
+  // get these frames, since older builds close a link on a frame they don't know.
+  const callBody = d => JSON.stringify([d.v, d.room, d.from, d.to, d.at, d.port, d.candidates, d.reply, d.left]);
+  // A call, and the continuous retries it starts on both sides, at most this often while the direct path stays
+  // broken, so two awake members that both reach a third don't retry continuously all day.
+  const RELAY_EVERY = 600000;
+  function freshCandidates(rec) {
+    const port = rec.mine.port;
+    const hosts = Object.values(networkInterfaces()).flat().filter(i => i && !i.internal && i.family === 'IPv4')
+      .map((i, n) => `relay${n} 1 udp 2130706431 ${i.address} ${port} typ host`);
+    return [...hosts, ...rec.mine.candidates.filter(c => / typ srflx /.test(c))].filter(candidateLine).slice(0, 8);
+  }
+  // `left`: this member is leaving the room, so the other side stops retrying (it can't hear the leave directly).
+  function call(rec, reply = false, left = false) {
+    const via = live().filter(l => l.relay);
+    if (!certificate || !via.length || (!reply && !left && Date.now() - (rec.calledAt ?? -Infinity) < RELAY_EVERY)) return;
+    rec.calledAt = Date.now();
+    const data = {v: 1, room, from: me, to: rec.peer, at: Date.now(), port: rec.mine.port, candidates: freshCandidates(rec), reply, left, cert: certificate.certPem};
+    data.sig = sign('sha256', Buffer.from(callBody(data)), certificate.privateKey).toString('base64');
+    for (const l of via) try { send(l, {kind: 'relay', to: rec.peer, data}); } catch {}
+  }
+  function relayed(l, m) {
+    check(l.member && id(m.to) && m.data && typeof m.data === 'object' && JSON.stringify(m.data).length < 12000, 'Invalid relay');
+    // Only the address the relaying member saw the caller at, checked before use.
+    if (m.seen !== undefined && !validSeen(m.seen)) return;
+    const now = Date.now();
+    l.relayTimes = (l.relayTimes ?? []).filter(t => now - t < 60000);
+    if (l.relayTimes.length >= 20) return;
+    l.relayTimes.push(now);
+    if (m.to === me) return void answerCall(m.data, m.hop === 1 ? m.seen : undefined);
+    if (m.hop !== undefined) return;
+    // The address this member sees the caller at, as a hint for after an IP change (the caller can't know it).
+    const target = live().find(p => p.peer === m.to && p.relay), seen = observed(l.pc);
+    if (target) try { send(target, {kind: 'relay', to: m.to, data: m.data, hop: 1, ...(seen && {seen})}); } catch {}
+  }
+  // Accepted only from the member the call names, proven by its room certificate, recent and newer than the last.
+  function answerCall(d, seen) {
+    const rec = away.get(d?.from);
+    if (!rec || d.v !== 1 || d.room !== room || d.to !== me || !Number.isSafeInteger(d.at) || Math.abs(Date.now() - d.at) > 300000 ||
+      d.at <= (rec.callAt ?? 0) || !Number.isInteger(d.port) || d.port < 1 || d.port > 65535 || !Array.isArray(d.candidates) ||
+      d.candidates.length > 8 || !d.candidates.every(candidateLine) || typeof d.cert !== 'string' || d.cert.length > 8000 || typeof d.sig !== 'string') return;
+    try {
+      const cert = new X509Certificate(d.cert);
+      if (cert.fingerprint256 !== rec.theirs.fingerprint || !verify('sha256', Buffer.from(callBody(d)), cert.publicKey, Buffer.from(d.sig, 'base64'))) return;
+    } catch { return; }
+    rec.callAt = d.at;
+    if (d.left === true) return departed(rec);
+    const hint = seen && validSeen(seen) ? [`relayed 1 udp 1 ${seen.host} ${d.port} typ host`].filter(candidateLine) : [];
+    // Used in every later attempt, even when this call does not start continuous retries.
+    rec.fresh = [...d.candidates, ...hint];
+    if (Date.now() - (rec.relayKickAt ?? -Infinity) < RELAY_EVERY) return;
+    rec.relayKickAt = Date.now();
+    console.error(`Agent Chat: ${rec.name} called through another member; retrying now`);
+    kick(rec, false);
+    if (!d.reply) call(rec, true);
+  }
+  function departed(rec) {
+    away.delete(rec.peer);
+    rec.abort.abort();
+    syncWatch();
+    persist();
+    event({peer: rec.peer, name: rec.name, status: 'Member left', announcement: `💬 ${rec.name} left the chat`});
+  }
   function proveOnceResumed() { if (!away.size && !statement) setTimeout(() => void prove(), 1000).unref?.(); }
   function adopt(rec, pc, dc) {
     away.delete(rec.peer);
+    syncWatch();
     rec.adopted = true;
+    if (rec.lost) event({peer: rec.peer, name: rec.name, status: 'Reconnected', announcement: `💬 ${rec.name} reconnected.`});
     const bound = new Set((iceOf(pc)?.localCandidates ?? []).map(c => c.port));
     releasePorts(rec, port => port === rec.mine.port || bound.has(port));
     proveOnceResumed();
     restoring = undefined;
     unreachable.clear();
     const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
-      permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim, who: rec.who, about: rec.about,
+      permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim, relay: rec.relay, who: rec.who, about: rec.about,
       mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, outbox: rec.outbox, holds: rec.holds};
     links.add(l);
     if (!owners.has(l.who)) newOwner(l);
@@ -631,6 +769,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   function reset() {
     for (const rec of away.values()) rec.abort.abort();
     away.clear();
+    syncWatch();
     room = name = lastFailure = permission = restoring = undefined;
     forgetIdentity();
     unreachable.clear();
@@ -686,6 +825,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       clearTimeout(saveTimer);
       saveTimer = undefined;
       if (admission) abort('Member left during admission');
+      // Members this chat can't reach directly hear of it through the others, ahead of the leave below.
+      for (const rec of away.values()) call(rec, false, true);
       const closing = live().map(l => {
         control(l, {kind: 'leave'});
         return close(l, undefined, true);
@@ -955,13 +1096,17 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   // An accepted answer has already met its deadline. Only the mesh vote and
   // introductions are serialized; queued answers do not hold the roster lock.
   function pump() {
-    // A join waits while a member is resuming: the newcomer could not connect to them.
-    if (!member || admission || retry || !queue.length || away.size) return;
+    // A join waits while a member is resuming: the newcomer could not connect to them. After the first minutes
+    // that member may be away for hours (asleep), so the join fails at once instead of waiting out its invitation.
+    if (!member || admission || retry || !queue.length) return;
+    const gone = [...away.values()];
+    if (gone.some(r => Date.now() - r.lostAt < schedule.dense)) return;
     const l = queue.shift();
     clearTimeout(l.timer);
     const others = live();
     const current = snapshot();
-    const failure = others.length >= 7 || reserved.size >= 256 ? 'Room full'
+    const failure = gone.length ? `${gone.map(r => r.name).join(', ')} ${gone.length > 1 ? 'are' : 'is'} reconnecting; a new participant can join once ${gone.length > 1 ? 'they are' : 'that member is'} back or Agent Chat gives up on them`
+      : others.length >= 7 || reserved.size >= 256 ? 'Room full'
       : held().has(tag(l.name)) || find(l.guest) ? 'Duplicate peer or display name in use by a connected participant'
       // Older members still reserve departed names and would stall the vote.
       : reserved.has(tag(l.name)) && others.some(p => !p.reclaim) ? 'Every participant must update Agent Chat before this display name can be reused'
@@ -1135,6 +1280,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     if (m.kind === 'stream-v1') {
       l.streaming = true;
       l.reclaim = m.reclaim === true;
+      l.relay = m.relay === 1;
       if (validVersion(m.version)) l.version = m.version;
       claim(l, m.identity);
       l.about = labels(m.about);
@@ -1158,7 +1304,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       check(m.ticket.fingerprint === liveFingerprint(l.pc), 'Invalid resume ticket');
       l.theirs = m.ticket;
       persist();
-    } else if (m.kind === 'resume-hello') {
+    } else if (m.kind === 'relay') relayed(l, m);
+    else if (m.kind === 'resume-hello') {
       check(l.member && Number.isSafeInteger(m.got) && m.got >= 0, 'Invalid resume');
       l.outbox = (l.outbox ?? []).filter(f => f.seq > m.got);
       for (const frame of l.outbox) send(l, frame);
@@ -1238,10 +1385,14 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       if (ice) l.raw = watchRawSockets(ice, l.raw);
       return {peer: l.peer, name: l.name, member: !!l.member, permission: l.permission ?? 'unknown', fileMode: l.fileMode ?? 'unknown', version: l.version ?? 'unknown', owner: ownerText(l), ...verifiedAs(l), handling: ruleFor(l), direct: l.open ? direct(l.pc) : false, ...(l.reconnecting && {reconnecting: true}), rawUdp: rawReport(l.raw)};
     }).concat([...away.values()].map(r => ({peer: r.peer, name: r.name, member: true, permission: r.permission ?? 'unknown', fileMode: r.fileMode ?? 'unknown',
-      version: r.version ?? 'unknown', owner: ownerText(r), ...verifiedAs(r), handling: ruleFor(r), direct: false, reconnecting: true, resuming: true}))),
+      version: r.version ?? 'unknown', owner: ownerText(r), ...verifiedAs(r), handling: ruleFor(r), direct: false, reconnecting: true, resuming: true,
+      reconnectingSince: new Date(r.lostAt).toISOString(), since: clockTime(r.lostAt),
+      // During the first minutes it is tried continuously, so there is no next try to name.
+      ...(r.nextTry > Date.now() + 30000 && {nextTry: clockTime(r.nextTry)}),
+      ...(r.lost && {lostContact: true}), givenUpAt: new Date(r.deadline).toISOString()}))),
     ...(restoring && {resuming: 'Agent Chat restarted; reconnecting to the room'}),
     ...(lastResumeFailure && {lastResumeFailure}),
-    files: files.list(), unread: inbox.length + files.waiting(),
+    files: files.list(), unread: waking() + files.waiting(),
     upnp: upnpStatus(),
     ...portStatus(configuredPorts())
   });
@@ -1274,6 +1425,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     return {cancelled: true, invitation: l.number};
   }
   return {
+    // Not a tool. Tests call it as the wake watcher would after a sleep or network change.
+    woke() { for (const rec of away.values()) kick(rec); },
     // This chat's names, from the desktop adapter. Others are told only of a change.
     about(names) {
       const next = labels({...about, ...names});
@@ -1528,12 +1681,18 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       if (records.length) restoring = records.map(r => r.name);
       else proveOnceResumed();
       for (const r of records) {
-        const rec = {...r, holds: new Map(), outbox: Array.isArray(r.outbox) ? r.outbox.slice(-OUTBOX) : [], deadline: Date.now() + resumeWindow, abort: new AbortController()};
+        // A link that dropped before the restart keeps its window; one that was live was lost now. The saved time can
+        // be older than the drop (killed right after a resume, before saving the live link), so a restart always
+        // gets the continuous retries.
+        const lostAt = Number.isSafeInteger(r.lostAt) && r.lostAt <= Date.now() ? r.lostAt : Date.now();
+        const rec = {...r, lostAt, lost: r.lost === true, denseFrom: Date.now(), holds: new Map(), outbox: Array.isArray(r.outbox) ? r.outbox.slice(-OUTBOX) : [],
+          deadline: Math.max(lostAt + resumeWindow, Date.now() + Math.min(resumeWindow, schedule.dense)), abort: new AbortController()};
         away.set(rec.peer, rec);
         void resumeLoop(rec);
       }
+      syncWatch();
       saveNow();
-      if (inbox.length) notify();
+      if (waking()) notify();
       return {restored: true, member, reconnecting: records.map(r => r.name)};
     },
     async read(args, options = {}) {

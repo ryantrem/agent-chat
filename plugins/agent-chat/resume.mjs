@@ -13,7 +13,7 @@ import { join } from 'node:path';
 export const STATE_FILE = 'agent-chat-room-v1.json';
 export const iceOf = pc => pc.iceTransports[0]?.connection;
 const strip = line => line.replace(/ generation \d+.*$/, '');
-const candidateLine = value => typeof value === 'string' && value.length < 300 &&
+export const candidateLine = value => typeof value === 'string' && value.length < 300 &&
   /^[A-Za-z0-9+/]+ 1 udp \d+ [0-9A-Fa-f.:]+ \d+ typ (host|srflx|prflx)( raddr [0-9A-Fa-f.:]+ rport \d+)?$/.test(value);
 const fingerprintOk = value => typeof value === 'string' && /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(value);
 const token = (value, min, max) => typeof value === 'string' && value.length >= min && value.length <= max && /^[A-Za-z0-9+/]+$/.test(value);
@@ -33,7 +33,7 @@ export function identity(pc) {
   const candidates = ice.localCandidates.filter(c => c.port === port || (c.type === 'srflx' && c.relatedPort === port))
     .map(c => strip(c.toSdp())).filter(candidateLine).slice(0, 8);
   // Test only: a ticket whose addresses are unreachable, as a STUN-derived address is behind an endpoint-dependent NAT.
-  if (process.env.AGENT_CHAT_TEST_UNREACHABLE_TICKET === '1') return {seed: randomBytes(24).toString('hex'), port, candidates: ['unreachable 1 udp 1 192.0.2.1 9 typ host']};
+  if (['1', '2'].includes(process.env.AGENT_CHAT_TEST_UNREACHABLE_TICKET)) return {seed: randomBytes(24).toString('hex'), port, candidates: ['unreachable 1 udp 1 192.0.2.1 9 typ host']};
   return {seed: randomBytes(24).toString('hex'), port, candidates};
 }
 // The peer's address as this side sees it on the live link. Behind an endpoint-dependent NAT (e.g. Azure's) the

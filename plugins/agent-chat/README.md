@@ -364,20 +364,53 @@ private to your account: room, names, the unread inbox, unacknowledged messages
 a per-room DTLS certificate, and permission settings with the proofs behind them). The restarted extension reloads it and
 reconnects each direct link on the same UDP port with connection identities the
 two members agreed over the old encrypted link, pinned by certificate
-fingerprint. No invitation, no relay and no notice are needed; the reconnect
+fingerprint. No invitation and no notice are needed; the reconnect
 takes about 10 s. Meanwhile the others list it as **reconnecting**, keep messages
-for it and deliver them once, and new joins wait. A member that does not return
-within 2 minutes is dropped with "Direct connection lost; could not reconnect".
-If that leaves a chat with no one connected (after its own restart or not), it
-leaves the room and says how to rejoin with a fresh invitation. The same
-resume also covers a link that drops for a few seconds. File transfers in
-progress are not resumed; send the file again. `leave` deletes the saved room.
+for it and deliver them once, and new joins wait. The same resume also covers a
+link that drops for longer: a machine that sleeps overnight, a home internet
+outage, or a room split in two by a network failure. File transfers in progress
+are not resumed; send the file again. `leave` deletes the saved room.
+
+A dropped link is retried for 24 hours, with no new invitation:
+
+- For the first 2 minutes (and again for 2 minutes after this machine wakes from
+  sleep or its network addresses change) it is retried continuously.
+- After that, both sides try in the same 20 s slot at the start of every UTC
+  minute, since a direct connection needs both sides sending at once and a
+  sleeping machine cannot say when it is back. A few seconds of clock difference
+  between machines still leaves most of the slot shared. So a member that comes
+  back reconnects within about a minute. The retries run inside the extension and
+  start no model turns.
+- If another member is still connected to both, each side sends a signed call
+  through it (Layer 2a): its current addresses, signed with its room certificate,
+  which the receiver checks against the certificate it pinned. Both then retry
+  at once (at most every 10 minutes, or right after a wake), which also finds a
+  member whose IP address changed. A member that leaves sends the same kind of
+  call, so the others hear of it even without a direct link. Only these calls are
+  passed on, never messages or files, and no server or GitHub is involved.
+  A member that disappears without leaving stays reconnecting until given up.
+- Status shows the member as "reconnecting since 4:43 AM; next try 5:01 AM".
+  After the first 2 minutes the chat gets "💬 Lost contact with B. Agent Chat will
+  keep trying for 24 hours; no new invitation is needed." It is shown at the next
+  read and does not start a model turn. "💬 B reconnected." and, after 24 hours,
+  "💬 Gave up on B after 24 hours. To bring them back, run `/agent-chat invite`
+  and send them the code." do.
+- While a member is reconnecting, `invite` is refused, and a join with an earlier
+  invitation waits through the first 2 minutes and then fails at once, naming
+  them, since the newcomer could not connect to them.
+
+A room split in two halves (each still connected inside) keeps the other half's
+members as reconnecting for those 24 hours, and becomes one room again once the
+path is back. If a chat has no one connected and no one left to retry, it
+leaves the room and says how to rejoin with a fresh invitation.
 Each side also remembers the address it saw the other use on the live link and
 tries it on resume. This matters behind NATs that map each destination
 separately, such as Azure's, where a member's own STUN-derived address is not
 reachable by its peers.
-Across different NATs the resume relies on the NAT keeping the same mappings,
-which most do for this short gap.
+Across different NATs the resume relies on the NAT keeping the same mappings or,
+after a long gap, on both sides sending in the same slot so that each opens its
+own NAT mapping (the answering side sends its checks without waiting for the
+other). A UPnP port mapping is renewed in each slot after 10 minutes away.
 Each resume uses a new generation of both members' connection identities,
 derived from secrets agreed once over the original link, and each member saves a
 generation before it can go live. So restarts can follow each other, even one
@@ -392,8 +425,8 @@ credentials), which `leave` does not delete; `status` shows it as
 `lastResumeFailure`.
 
 Without an owner, a stopped runtime loses the room once the others drop it (after
-2 minutes). If the chat is resumed sooner, it reconnects as above. Otherwise it
-tries for up to 2 minutes, then posts one 💬 notice saying it could not
+24 hours). If the chat is resumed sooner, it reconnects as above. Otherwise it
+tries for up to 24 hours, then posts one 💬 notice saying it could not
 reconnect, naming the other participants and showing how to rejoin with the same
 name. If nothing was saved (an older build), it posts the disconnected notice at once. `/agent-chat status`
 also reports the lost room until you create, join or leave. No notice

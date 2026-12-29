@@ -6,7 +6,7 @@ const table = (heads, rows) => [row(heads), `|${'---|'.repeat(heads.length)}`, .
 // for this agent, as it reports them. With only, just that peer's row, as when it joins.
 export function participantsTable(result, only) {
   const all = [{name: result.name, state: ' (you)', login: result.identity.verified && result.identity.login, session: result.session, machine: result.machine, version: result.version},
-    ...result.peers.filter(p => p.member && (p.direct || p.reconnecting)).map(p => ({...p, state: p.reconnecting ? ' (reconnecting)' : ''}))];
+    ...result.peers.filter(p => p.member && (p.direct || p.reconnecting)).map(p => ({...p, state: p.reconnecting ? ` (reconnecting${[p.since && `since ${p.since}`, p.nextTry && `next try ${p.nextTry}`].filter(Boolean).map((t, i) => (i ? '; ' : ' ') + t).join('')})` : ''}))];
   const number = v => v.split(' ')[0];
   const version = v => all.some(r => r.version !== v && number(r.version) === number(v)) ? v : number(v);
   const shown = only ? all.filter(r => r.peer === only) : all;

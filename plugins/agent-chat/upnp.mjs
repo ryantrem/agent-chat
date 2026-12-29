@@ -214,7 +214,8 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
   // candidates: werift local candidates; helperPorts: optional {range, lock} for discovery sockets.
   // onChecked(ports): called once before adding mappings with external ports another mapping already owns.
   // Returns a release function and the mapped external ports.
-  async function mapReflexive(candidates, {lease = 900, helperPorts, onChecked} = {}) {
+  // renew: add the mapping again even if the router already sends the port to this host, which extends its lease.
+  async function mapReflexive(candidates, {lease = 900, helperPorts, onChecked, renew = false} = {}) {
     if (process.env.AGENT_CHAT_UPNP === '0') { last = {enabled: false, state: 'disabled'}; return none; }
     const srflx = candidates.filter(c => c.type === 'srflx' && c.transport?.toLowerCase() === 'udp' &&
       ipv4(c.host) && c.port && c.relatedPort && (ipv4(c.relatedAddress) || WILDCARD.has(c.relatedAddress)));
@@ -258,7 +259,7 @@ export function createUpnp({interfaces = localInterfaces, find = search, fetch: 
       }
       // Already sent to this ICE socket by an entry this host did not create here: use it, never claim it, so
       // release leaves it to whoever made it.
-      if (before) {
+      if (before && !renew) {
         Object.assign(entry, {result: 'mapped', internalClient: 'this host', existing: true});
         ports.push(c.port);
         continue;
