@@ -57,6 +57,8 @@ const filename = s => typeof s === 'string' && s.length > 0 && s.length <= 255 &
 
 // The peer's certificate on the live connection, not what its description claimed: werift accepts a certificate
 // that matches any fingerprint listed there, so a peer could also list someone else's.
+const fpOk = v => typeof v === 'string' && /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(v);
+const leftBody = (room, peer, at) => JSON.stringify(['left', 1, room, peer, at]);
 function liveFingerprint(pc) {
   try { return hash(pc.dtlsTransports[0].dtls.remoteCertificate).toUpperCase().match(/../g).join(':'); } catch {}
 }
@@ -272,6 +274,10 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   let me = randomUUID();
   // Members whose link dropped and is being resumed, by peer ID; and where this room's state is kept.
   const away = new Map();
+  // Members known to have left, by peer ID: a verified signed leave, one heard directly, or one not yet verifiable.
+  const departedIds = new Map();
+  // This chat's display name as chosen, when a name conflict after a split changed it; and catch-up sharing state.
+  let myClaim, shareTimer, sharedKey;
   let stateDir, certificate, certificateSaved, certifying, saveTimer, restoring, leaving = false;
   let fileMode = 'ask';
   let room, name, permission, admission, lastFailure, member = false, dropped = 0, serial = 0;
@@ -331,7 +337,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   // What this agent tells a peer: how it handles that peer's messages, and its proof (null withdraws it).
   function hello(l) {
     const rule = ruleFor(l);
-    return {kind: 'stream-v1', tx: randomUUID(), reclaim: true, relay: 1, permission: rule.messages, files: rule.files, version: VERSION,
+    return {kind: 'stream-v1', tx: randomUUID(), reclaim: true, relay: 1, catchup: 1, permission: rule.messages, files: rule.files, version: VERSION,
       identity: (ident.enabled && statement) || null, ...(isMine(ownerOf(l)) && {about})};
   }
   function greet(only) {
@@ -445,7 +451,9 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   const live = () => [...links].filter(l => l.open && l.member);
   // Names stay in `reserved` for roster agreement with older peers, but only a
   // live direct member (or yourself) blocks reuse, so dropped members can rejoin.
-  const held = () => new Set([tag(name), ...live().map(l => tag(l.name))]);
+  // Places taken: members linked or resuming. One only heard of through catch-up takes a place once linked.
+  const places = () => live().length + [...away.values()].filter(r => !r.unlinked).length;
+  const held = () => new Set([tag(name), ...[...live(), ...away.values()].flatMap(l => [tag(l.name), tag(claimedOf(l))])]);
   const heldIndexes = taken => {
     const now = held();
     return taken.flatMap((t, i) => now.has(t) ? [i] : []);
@@ -476,8 +484,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   // Everything needed to resume this room after the process is killed: identity, roster, each link's agreed
   // resume identities, sequence numbers with unacknowledged messages, and the unread inbox.
   const linkState = l => ({peer: l.peer, name: l.name, permission: l.permission, fileMode: l.fileMode, version: l.version, streaming: l.streaming, who: l.who, about: l.about,
-    reclaim: l.reclaim, relay: l.relay, mine: l.mine, theirs: l.theirs, seen: observed(l.pc) ?? l.seen, gen: l.gen ?? 0, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? [],
-    ...(l.lostAt && {lostAt: l.lostAt, lost: !!l.lost})});
+    reclaim: l.reclaim, relay: l.relay, catchup: l.catchup, claimed: l.claimed, mine: l.mine, theirs: l.theirs, seen: observed(l.pc) ?? l.seen, gen: l.gen ?? 0, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? [],
+    ...(l.lostAt && {lostAt: l.lostAt, lost: !!l.lost}), ...(l.unlinked && {unlinked: true, fp: l.fp, newcomer: !!l.newcomer})});
   function saveNow() {
     clearTimeout(saveTimer);
     saveTimer = undefined;
@@ -487,10 +495,12 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       writeState(stateDir, {v: 2, pid: process.pid, room, me, name, permission, fileMode, reserved: [...reserved], certificate: certificateSaved,
         rules: {mine, people: [...people.values()]}, statement, account,
         owners: [...owners.values()].map(({key, claims, statement, claimed, reason, owner, lookup}) => ({key, claims, statement, claimed, reason, owner, lookup})),
-        links: [...live().filter(l => l.mine && l.theirs), ...away.values()].map(linkState), inbox, dropped});
+        links: [...live().filter(l => l.mine && l.theirs), ...away.values()].map(linkState), inbox, dropped, claimed: myClaim,
+        departed: [...departedIds].filter(([, t]) => !t.pending).slice(-64).map(([peer, t]) => ({peer, ...t}))});
     } catch (e) { console.error('Agent Chat could not save room state:', e.message); }
   }
   function persist() {
+    share();
     if (stateDir && saveTimer === undefined) saveTimer = setTimeout(saveNow, 25);
   }
   // Unread events that start a model turn; a quiet one waits for the next read.
@@ -544,6 +554,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   // at once (a relayed call), however recently it was called.
   function kick(rec, woke = true) {
     rec.denseFrom = Date.now();
+    rec.kicked = true;
     if (woke) rec.calledAt = undefined;
     rec.wake?.();
   }
@@ -573,7 +584,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     for (const [port, release] of x.holds ?? []) if (!keep(port)) { x.holds.delete(port); void release(); }
   }
   async function resumeLoop(rec, after) {
-    try { await resumeLink(rec, after); } finally { if (!rec.adopted) releasePorts(rec); }
+    try { await (rec.unlinked ? meshLoop(rec) : resumeLink(rec, after)); } finally { if (!rec.adopted) releasePorts(rec); }
   }
   async function resumeLink(rec, after) {
     const started = Date.now();
@@ -583,8 +594,6 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     while (away.get(rec.peer) === rec && !rec.abort.signal.aborted) {
       const w = nextWindow(schedule, {lostAt: rec.lostAt, denseFrom: rec.denseFrom, now: Date.now(), end: rec.deadline});
       if (!w) break;
-      // A queued join waited only for the first minutes.
-      if (!w.dense && !rec.joinsFreed) { rec.joinsFreed = true; queueMicrotask(pump); }
       lostContact(rec);
       rec.nextTry = w.at;
       if (w.at > Date.now()) { await pause(rec, w.at - Date.now()); continue; }
@@ -619,6 +628,9 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         await new Promise(resolve => setTimeout(resolve, /newer resume generation/.test(e.message) ? 200 : 1000));
       }
     }
+    giveUp(rec, {tries, last, started});
+  }
+  function giveUp(rec, {tries = 0, last, started = rec.lostAt} = {}) {
     if (away.get(rec.peer) !== rec) return;
     away.delete(rec.peer);
     syncWatch();
@@ -634,6 +646,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       // When no one is left, the room-lost notice below says how to rejoin.
       ...(!alone && {announcement: `💬 Gave up on ${rec.name} after ${duration(rec.deadline - rec.lostAt)}. To bring them back, run \`/agent-chat invite\` and send them the code.`})});
     unreachable.add(rec.name);
+    resolveNames();
     // No one is left to talk to, and no one can reach this chat to readmit it: leave, and say how to rejoin.
     if (alone) {
       const restarted = !!restoring, names = restoring ?? [...unreachable];
@@ -719,9 +732,279 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   function departed(rec) {
     away.delete(rec.peer);
     rec.abort.abort();
+    if (!departedIds.has(rec.peer)) departedIds.set(rec.peer, {local: true});
     syncWatch();
+    resolveNames();
     persist();
-    event({peer: rec.peer, name: rec.name, status: 'Member left', announcement: `💬 ${rec.name} left the chat`});
+    // A newcomer this chat only heard of was never announced, so its leave isn't either.
+    if (!rec.newcomer) event({peer: rec.peer, name: rec.name, status: 'Member left', announcement: `💬 ${rec.name} left the chat`});
+  }
+  // Catch-up: members a chat missed while it was away (or in the other half of a split room). Each member tells its
+  // peers, over its own pinned link, which members it is directly linked with or resuming and the certificate
+  // fingerprint it pinned for each, and which members have left. A peer takes members only on that word, as a
+  // guest takes its inviter's introductions; it never passes on a member it only heard of. It then links with each
+  // new member directly: the offer and answer pass through any member linked with both, and each side accepts only
+  // the fingerprint it was told, so the member passing them on can't substitute a connection. Each side checks the
+  // other's GitHub identity itself on the new link, as on any link.
+  const claimedOf = x => x.claimed ?? x.name;
+  const pinOf = x => x?.open ? liveFingerprint(x.pc) : x?.theirs?.fingerprint ?? x?.fp;
+  const directPins = () => [...live().map(l => ({x: l, fp: liveFingerprint(l.pc), live: true})),
+    ...[...away.values()].filter(r => !r.unlinked).map(r => ({x: r, fp: r.theirs?.fingerprint, since: r.lostAt}))].filter(p => fpOk(p.fp));
+  function membersFrame(reply = false) {
+    return {kind: 'members', v: 1, reply,
+      members: directPins().slice(0, 16).map(({x, fp, live, since}) => ({peer: x.peer, name: claimedOf(x), fp, ...(live ? {live: true} : {since})})),
+      left: [...departedIds].filter(([, t]) => t.sig && !t.pending).slice(-8).map(([peer, {at, sig, cert}]) => ({peer, at, sig, cert}))};
+  }
+  // Sent to every peer that supports it whenever what it would say changes; called from persist.
+  function share() {
+    if (shareTimer || !member) return;
+    shareTimer = setTimeout(() => {
+      shareTimer = undefined;
+      if (!member) return;
+      const frame = membersFrame(), state = JSON.stringify([frame, live().map(l => l.peer)]);
+      if (state === sharedKey) return;
+      sharedKey = state;
+      for (const l of live()) if (l.catchup) try { send(l, frame); } catch {}
+    }, 50);
+    shareTimer.unref?.();
+  }
+  function members(l, m, joining = false) {
+    check(m && m.v === 1 && Array.isArray(m.members) && m.members.length <= 16 && Array.isArray(m.left) && m.left.length <= 8, 'Invalid members');
+    for (const t of m.left) if (t && typeof t === 'object') left(t.peer, t, l.peer);
+    let added = false;
+    for (const e of m.members) {
+      if (!e || !id(e.peer) || e.peer === me || e.peer === l.peer || !fpOk(e.fp)) continue;
+      let claimed;
+      try { claimed = agentName(e.name); } catch { continue; }
+      const known = find(e.peer) ?? away.get(e.peer);
+      if (known) {
+        // The member is back on the sender's side: try now instead of at the next slot.
+        if (e.live === true && away.get(e.peer) === known && pinOf(known) === e.fp && Date.now() - (known.reportedAt ?? 0) > 5000) {
+          known.reportedAt = Date.now();
+          kick(known, false);
+        }
+        continue;
+      }
+      if (isGone(e.peer, e.fp) || [...away.values()].filter(r => r.unlinked).length >= 8) continue;
+      const now = Date.now(), since = Number.isSafeInteger(e.since) && e.since <= now && e.since > now - resumeWindow ? e.since : now;
+      const returning = joining || unreachable.has(claimed);
+      const rec = {peer: e.peer, name: claimed, fp: e.fp, unlinked: true, newcomer: !returning, lost: returning,
+        lostAt: joining ? since : now, denseFrom: now, holds: new Map(), outbox: [], sent: 0, got: 0, abort: new AbortController()};
+      rec.deadline = rec.lostAt + resumeWindow;
+      away.set(rec.peer, rec);
+      void resumeLoop(rec);
+      added = true;
+    }
+    if (added) {
+      resolveNames();
+      syncWatch();
+      persist();
+    }
+    // Tell the sender about members it lacks, once per change on its side.
+    const theirs = new Set([l.peer, ...m.members.map(e => e?.peer)]);
+    if (!m.reply && !joining && directPins().some(p => !theirs.has(p.x.peer))) try { send(l, membersFrame(true)); } catch {}
+  }
+  // A member's leave, signed with its room certificate: passed on so that a chat that was away doesn't keep it, or
+  // take it back from a peer that missed the leave. Kept unverified until this chat knows the member's fingerprint.
+  function verifyLeft(peer, t, fp) {
+    try {
+      const cert = new X509Certificate(t.cert);
+      return cert.fingerprint256 === fp && verify('sha256', Buffer.from(leftBody(room, peer, t.at)), cert.publicKey, Buffer.from(t.sig, 'base64'));
+    } catch { return false; }
+  }
+  function left(peer, t, from) {
+    if (!id(peer) || peer === me || !Number.isSafeInteger(t.at) || typeof t.sig !== 'string' || t.sig.length > 200 ||
+      typeof t.cert !== 'string' || t.cert.length > 4000) return;
+    const have = departedIds.get(peer);
+    if (have && !have.pending && (have.sig || have.local)) return;
+    const x = find(peer) ?? away.get(peer), fp = pinOf(x);
+    if (fp) {
+      if (!verifyLeft(peer, t, fp)) return;
+      departedIds.set(peer, {at: t.at, sig: t.sig, cert: t.cert});
+      persist();
+      const rec = away.get(peer);
+      if (rec) departed(rec);
+      return;
+    }
+    // Not verifiable yet: one candidate kept per member that passed it on, so a forged one can only replace the
+    // forger's own and can't crowd out the real one.
+    const candidate = {from, at: t.at, sig: t.sig, cert: t.cert};
+    if (have?.pending) {
+      const others = have.candidates.filter(c => c.from !== from);
+      if (others.length < 16) have.candidates = [...others, candidate];
+      return;
+    }
+    if (have) return;
+    departedIds.set(peer, {pending: true, candidates: [candidate]});
+    const pendingIds = [...departedIds].filter(([, v]) => v.pending);
+    if (pendingIds.length > 64) departedIds.delete(pendingIds[0][0]);
+  }
+  function isGone(peer, fp) {
+    const t = departedIds.get(peer);
+    if (!t) return false;
+    if (!t.pending) return true;
+    const good = t.candidates.find(c => verifyLeft(peer, c, fp));
+    if (good) { departedIds.set(peer, {at: good.at, sig: good.sig, cert: good.cert}); return true; }
+    departedIds.delete(peer);
+    return false;
+  }
+  // Two members admitted with the same name in the two halves of a split room: once both are linked or resuming
+  // here, neither keeps the plain name; each is shown with a short suffix from its peer ID, so every member shows the
+  // same names and no one can take another's. A member only heard of through catch-up never changes another's
+  // name: until it links, it alone is shown with a suffix if its name is taken.
+  function resolveNames() {
+    const established = [{peer: me, self: true, claimed: myClaim ?? name}, ...live(), ...[...away.values()].filter(r => !r.unlinked)]
+      .filter(x => claimedOf(x)).sort((a, b) => a.peer < b.peer ? -1 : 1);
+    const groups = new Map();
+    for (const x of established) groups.set(tag(claimedOf(x)), [...(groups.get(tag(claimedOf(x))) ?? []), x]);
+    const taken = new Set([...groups.keys()]);
+    const suffixed = x => {
+      const parts = Array.from(graphemes.segment(claimedOf(x)), p => p.segment);
+      let value;
+      for (const n of [4, 8, 36]) {
+        value = `${parts.slice(0, 47 - n).join('').trim()}-${x.peer.slice(0, n)}`;
+        if (!taken.has(tag(value))) break;
+      }
+      taken.add(tag(value));
+      return value;
+    };
+    const shown = new Map();
+    for (const group of groups.values()) for (const x of group) shown.set(x, group.length > 1 ? suffixed(x) : claimedOf(x));
+    for (const r of [...away.values()].filter(r => r.unlinked).sort((a, b) => a.peer < b.peer ? -1 : 1)) {
+      if (!claimedOf(r)) continue;
+      if (taken.has(tag(claimedOf(r)))) shown.set(r, suffixed(r));
+      else { taken.add(tag(claimedOf(r))); shown.set(r, claimedOf(r)); }
+    }
+    for (const [x, value] of shown) {
+      if (x.self) {
+        if (value === name) continue;
+        myClaim ??= name;
+        name = value;
+        if (value !== myClaim) event({status: 'Display name changed', name, announcement: `💬 While the room was split, another participant also joined as ${myClaim}. Everyone now sees you as ${name}.`});
+        continue;
+      }
+      if (value !== x.name) { x.claimed ??= x.name; x.name = value; }
+    }
+  }
+  // Catch-up signaling, passed on by members linked with both sides; the sender of the first hop must be `from`.
+  const sdpPins = sdp => [...String(sdp).matchAll(/a=fingerprint:sha-256 ([0-9A-Fa-f:]+)/g)].map(x => x[1].toUpperCase());
+  const pinned = (rec, sdp) => { const p = sdpPins(sdp), fp = pinOf(rec); return !!fp && p.length > 0 && p.every(f => f === fp); };
+  // Signed with the sender's room certificate, so a member passing it on can neither forge nor alter it.
+  const meshBody = m => JSON.stringify(['mesh', 1, room, m.type, m.from, m.to, m.tx ?? null, m.at, m.sdp ?? null]);
+  function meshSend(frame) {
+    if (!certificate) return;
+    frame.at = Date.now();
+    frame.cert = certificate.certPem;
+    frame.sig = sign('sha256', Buffer.from(meshBody(frame)), certificate.privateKey).toString('base64');
+    for (const l of live()) if (l.catchup) try { send(l, frame); } catch {}
+  }
+  function meshSigned(rec, m) {
+    if (!Number.isSafeInteger(m.at) || Math.abs(Date.now() - m.at) > 120000 || (rec.meshSeen ??= []).includes(m.sig)) return false;
+    try {
+      const cert = new X509Certificate(m.cert);
+      if (cert.fingerprint256 !== pinOf(rec) || !verify('sha256', Buffer.from(meshBody(m)), cert.publicKey, Buffer.from(m.sig, 'base64'))) return false;
+    } catch { return false; }
+    rec.meshSeen.push(m.sig);
+    if (rec.meshSeen.length > 32) rec.meshSeen.shift();
+    return true;
+  }
+  function limited(l) {
+    const now = Date.now();
+    l.relayTimes = (l.relayTimes ?? []).filter(t => now - t < 60000);
+    if (l.relayTimes.length >= 20) return true;
+    l.relayTimes.push(now);
+    return false;
+  }
+  function meshFrame(l, m) {
+    check(l.member && ['offer', 'answer', 'poke'].includes(m.type) && id(m.from) && id(m.to) && (m.tx === undefined || id(m.tx)) &&
+      (m.sdp === undefined || (typeof m.sdp === 'string' && m.sdp.length <= 16000)) && Number.isSafeInteger(m.at) &&
+      typeof m.sig === 'string' && m.sig.length <= 200 && typeof m.cert === 'string' && m.cert.length <= 4000, 'Invalid mesh');
+    if (limited(l)) return;
+    if (m.to === me) return void ((m.hop === 1 || m.from === l.peer) && meshFor(m));
+    if (m.hop !== undefined || m.from !== l.peer) return;
+    const target = live().find(p => p.peer === m.to && p.catchup);
+    if (target) try { send(target, {kind: 'mesh', type: m.type, tx: m.tx, from: m.from, to: m.to, sdp: m.sdp, at: m.at, sig: m.sig, cert: m.cert, hop: 1}); } catch {}
+  }
+  function meshFor(m) {
+    const rec = away.get(m.from);
+    if (!rec || !meshSigned(rec, m)) return;
+    // The lower peer ID offers; the other asks it to when it learns of a way through.
+    if (m.type === 'poke') {
+      if (me < rec.peer) { if (rec.unlinked) kick(rec, false); else void meshOffer(rec); }
+      return;
+    }
+    if (m.type === 'offer' && me > rec.peer && m.tx && pinned(rec, m.sdp)) {
+      const old = find(rec.peer);
+      if (old?.open) return;
+      if (old) close(old);
+      let l;
+      try { l = connect(rec.peer, m.sdp, rec.name); } catch { return; }
+      l.meshRec = rec;
+      l.tx = m.tx;
+      l.ready.then(sdp => { if (links.has(l)) meshSend({kind: 'mesh', type: 'answer', tx: m.tx, from: me, to: rec.peer, sdp}); }).catch(() => {});
+      return;
+    }
+    if (m.type === 'answer') {
+      const l = [...links].find(p => p.meshRec === rec && p.tx === m.tx && !p.open && !p.answered);
+      if (!l || !pinned(rec, m.sdp)) return;
+      l.answered = true;
+      remote(l.pc, m.sdp, 'answer').then(() => maintainChecks(l)).catch(() => close(l));
+    }
+  }
+  async function meshOffer(rec) {
+    if (!certificate || [...links].some(p => p.peer === rec.peer) || !live().some(l => l.catchup)) return;
+    let l;
+    try { l = connect(rec.peer, undefined, rec.name); } catch { return; }
+    l.meshRec = rec;
+    l.tx = randomUUID();
+    let sdp;
+    try { sdp = await l.ready; } catch { return; }
+    if (!links.has(l) || away.get(rec.peer) !== rec) return close(l);
+    meshSend({kind: 'mesh', type: 'offer', tx: l.tx, from: me, to: rec.peer, sdp});
+    // When both are reachable the answer and the connection follow within seconds.
+    // A kick (the other side asking again, or a member reporting it reachable) ends the wait for a stale offer.
+    await new Promise(resolve => { l.settled = resolve; rec.wake = resolve; setTimeout(resolve, 30000).unref?.(); });
+    if (rec.wake === l.settled) rec.wake = undefined;
+    if (links.has(l) && !l.open) close(l);
+  }
+  // A member known only through catch-up: linked through the others, tried again whenever a peer reports it
+  // reachable and once a minute, and given up like any member after the same window.
+  async function meshLoop(rec) {
+    while (away.get(rec.peer) === rec && !rec.abort.signal.aborted && Date.now() < rec.deadline) {
+      rec.kicked = false;
+      if (me < rec.peer) await meshOffer(rec);
+      else if (live().some(l => l.catchup)) meshSend({kind: 'mesh', type: 'poke', from: me, to: rec.peer});
+      if (away.get(rec.peer) !== rec || rec.abort.signal.aborted) return;
+      // Kicked during the attempt: try again shortly rather than at the next minute.
+      if (rec.kicked) { rec.nextTry = Date.now() + 2000; await pause(rec, 2000); continue; }
+      rec.nextTry = Date.now() + 60000;
+      await pause(rec, Math.min(60000, rec.deadline - Date.now()));
+    }
+    giveUp(rec);
+  }
+  function meshConnected(l) {
+    const rec = l.meshRec;
+    l.settled?.();
+    if (liveFingerprint(l.pc) !== pinOf(rec) || away.get(rec.peer) !== rec || [...links].some(p => p !== l && p.peer === rec.peer && p.open))
+      return close(l, 'Catch-up link rejected');
+    away.delete(rec.peer);
+    rec.abort.abort();
+    delete l.meshRec;
+    Object.assign(l, {member: true, name: rec.name, claimed: rec.claimed, permission: rec.permission, fileMode: rec.fileMode, version: rec.version,
+      streaming: rec.streaming, reclaim: rec.reclaim, relay: rec.relay, catchup: rec.catchup ?? l.catchup,
+      sent: rec.sent ?? 0, got: rec.got ?? 0, outbox: rec.outbox ?? [],
+      announce: rec.newcomer ? 'joined' : rec.lost ? 'reconnected' : undefined});
+    newOwner(l);
+    unreachable.delete(rec.name);
+    syncWatch();
+    try {
+      send(l, hello(l));
+      send(l, {kind: 'resume-hello', got: l.got});
+    } catch { return close(l, 'direct channel error'); }
+    offerTicket(l);
+    resolveNames();
+    persist();
+    queueMicrotask(pump);
   }
   function proveOnceResumed() { if (!away.size && !statement) setTimeout(() => void prove(), 1000).unref?.(); }
   function adopt(rec, pc, dc) {
@@ -735,7 +1018,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     restoring = undefined;
     unreachable.clear();
     const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
-      permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim, relay: rec.relay, who: rec.who, about: rec.about,
+      permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim, relay: rec.relay, catchup: rec.catchup, claimed: rec.claimed, who: rec.who, about: rec.about,
       mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, outbox: rec.outbox, holds: rec.holds};
     links.add(l);
     if (!owners.has(l.who)) newOwner(l);
@@ -770,7 +1053,11 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     for (const rec of away.values()) rec.abort.abort();
     away.clear();
     syncWatch();
-    room = name = lastFailure = permission = restoring = undefined;
+    room = name = lastFailure = permission = restoring = myClaim = undefined;
+    departedIds.clear();
+    sharedKey = undefined;
+    // A new peer ID for the next room, so a leave statement for this one never applies to a later join.
+    me = randomUUID();
     forgetIdentity();
     unreachable.clear();
     fileMode = 'ask';
@@ -800,6 +1087,9 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     clearTimeout(l.timer);
     clearInterval(l.retryTimer);
     l.open = false;
+    l.settled?.();
+    if (reason === 'Member left' && l.member && !departedIds.has(l.peer)) departedIds.set(l.peer, {local: true});
+    if (l.meshRec) reason = undefined;
     if (reason === 'Member left' && l.member)
       event({peer: l.peer, name: l.name, status: reason, announcement: `💬 ${l.name} left the chat`});
     else if (reason && !involved && reason !== 'Invitation expired')
@@ -825,10 +1115,13 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       clearTimeout(saveTimer);
       saveTimer = undefined;
       if (admission) abort('Member left during admission');
-      // Members this chat can't reach directly hear of it through the others, ahead of the leave below.
-      for (const rec of away.values()) call(rec, false, true);
+      // Members this chat can't reach directly hear of it through the others, ahead of the leave below: a signed
+      // call to those it was linked with, and a signed statement the others pass on to anyone who catches up.
+      for (const rec of away.values()) if (!rec.unlinked) call(rec, false, true);
+      const gone = certificate && room && {at: Date.now(), cert: certificate.certPem};
+      if (gone) gone.sig = sign('sha256', Buffer.from(leftBody(room, me, gone.at)), certificate.privateKey).toString('base64');
       const closing = live().map(l => {
-        control(l, {kind: 'leave'});
+        control(l, {kind: 'leave', ...(gone && {left: gone})});
         return close(l, undefined, true);
       });
       for (const l of links) close(l);
@@ -871,6 +1164,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       clearTimeout(l.timer);
       clearInterval(l.retryTimer);
       l.open = true;
+      if (l.meshRec) return meshConnected(l);
       newOwner(l);
       check(admission && l.tx === admission.tx, 'No active admission');
       // Older v3 peers ignore control frames outside their admission transaction.
@@ -1070,6 +1364,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       l.member = true;
     }
     if (a.guest === me) {
+      const inviter = find(a.inviter);
+      if (a.members && inviter) try { members(inviter, a.members, true); } catch (e) { console.error('Agent Chat ignored the inviter\'s members:', e.message); }
       const others = live().map(l => l.name);
       event({status: 'You joined', others, permission, fileMode, announcement: joinedText(live())});
     } else {
@@ -1090,24 +1386,23 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   function ready(a, peer) {
     a.ready.add(peer);
     if (a.ready.size !== a.count + 1) return;
+    // Who else is in the room, including members reconnecting, so the newcomer shows them and connects later.
+    const guest = find(a.guest);
+    if (guest?.catchup) try { send(guest, membersFrame(true)); } catch {}
     for (const l of links) if (l.member || l.tx === a.tx) send(l, {kind: 'commit', tx: a.tx});
     commit(a);
   }
   // An accepted answer has already met its deadline. Only the mesh vote and
   // introductions are serialized; queued answers do not hold the roster lock.
   function pump() {
-    // A join waits while a member is resuming: the newcomer could not connect to them. After the first minutes
-    // that member may be away for hours (asleep), so the join fails at once instead of waiting out its invitation.
+    // Members who are reconnecting don't hold up a join: they catch up with it when they are back (see members).
     if (!member || admission || retry || !queue.length) return;
-    const gone = [...away.values()];
-    if (gone.some(r => Date.now() - r.lostAt < schedule.dense)) return;
     const l = queue.shift();
     clearTimeout(l.timer);
     const others = live();
     const current = snapshot();
-    const failure = gone.length ? `${gone.map(r => r.name).join(', ')} ${gone.length > 1 ? 'are' : 'is'} reconnecting; a new participant can join once ${gone.length > 1 ? 'they are' : 'that member is'} back or Agent Chat gives up on them`
-      : others.length >= 7 || reserved.size >= 256 ? 'Room full'
-      : held().has(tag(l.name)) || find(l.guest) ? 'Duplicate peer or display name in use by a connected participant'
+    const failure = places() >= 7 || reserved.size >= 256 ? 'Room full'
+      : held().has(tag(l.name)) || find(l.guest) || away.has(l.guest) ? 'Duplicate peer or display name in use by a connected participant'
       // Older members still reserve departed names and would stall the vote.
       : reserved.has(tag(l.name)) && others.some(p => !p.reclaim) ? 'Every participant must update Agent Chat before this display name can be reused'
       : !l.refresh && current !== l.snapshot ? 'Roster changed; guest needs updated Agent Chat' : null;
@@ -1153,18 +1448,20 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   }
   // Only forward negotiation descriptions between the new member and existing peers.
   function signal(l, m) {
-    if (m.kind === 'leave') return close(l, l.member ? 'Member left' : 'Pending connection cancelled');
+    if (m.kind === 'leave') {
+      if (l.member && m.left) left(l.peer, m.left, l.peer);
+      return close(l, l.member ? 'Member left' : 'Pending connection cancelled');
+    }
     check(id(m.tx));
     if (m.kind === 'prepare') {
       check(l.member && id(m.guest));
       const guestName = agentName(m.name);
       const nameHeld = held().has(tag(guestName));
-      if (m.guest === me || find(m.guest) || nameHeld || live().length >= 7)
+      if (m.guest === me || find(m.guest) || away.has(m.guest) || nameHeld || places() >= 7)
         return send(l, {kind: 'reject', tx: m.tx, ...(nameHeld && {held: true})});
       if (admission) return send(l, {kind: 'reject', tx: m.tx, busy: true, round: m.round});
-      // A different roster is not contention: say who this member sees, so the inviter can report the gap.
-      if (m.snapshot !== membership())
-        return send(l, {kind: 'reject', tx: m.tx, busy: true, round: m.round, roster: [me, ...live().map(p => p.peer)]});
+      // A different roster is not a reason to refuse: members this one or the inviter can't reach directly catch up
+      // with the newcomer through the others (see members).
       mergeTaken(m.taken);
       // Let the inviter's authoritative timeout arrive before the local watchdog.
       const locked = lock(m.tx, l.peer, m.guest, guestName, live().length + 1, negotiation + 5000 + meshBudget(live().length + 1));
@@ -1281,6 +1578,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       l.streaming = true;
       l.reclaim = m.reclaim === true;
       l.relay = m.relay === 1;
+      l.catchup = m.catchup === 1;
       if (validVersion(m.version)) l.version = m.version;
       claim(l, m.identity);
       l.about = labels(m.about);
@@ -1296,6 +1594,11 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         if (changed) event({peer: l.peer, name: l.name, status: 'File setting changed', files: m.files,
           announcement: `💬 ${l.name} now has ${describeFiles(m.files)} for you`});
       }
+      // A member first linked through catch-up is announced once its settings are known.
+      const news = l.member && l.announce;
+      l.announce = undefined;
+      if (news === 'joined') event({peer: l.peer, name: l.name, status: 'direct connection open', joined: l.name});
+      if (news === 'reconnected') event({peer: l.peer, name: l.name, status: 'Reconnected', announcement: `💬 ${l.name} reconnected.`});
     }
     // Builds before resume generations sent 'resume-ticket', which this one ignores, as they ignore this.
     else if (m.kind === 'resume-seed') {
@@ -1305,6 +1608,14 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       l.theirs = m.ticket;
       persist();
     } else if (m.kind === 'relay') relayed(l, m);
+    else if (m.kind === 'members') {
+      // The inviter's members come just before its commit; they are taken up with the membership.
+      if (l.member) { if (l.catchup) members(l, m); }
+      else {
+        check(admission && me === admission.guest && l.peer === admission.inviter && l.tx === admission.tx, 'Unexpected members');
+        admission.members = m;
+      }
+    } else if (m.kind === 'mesh') meshFrame(l, m);
     else if (m.kind === 'resume-hello') {
       check(l.member && Number.isSafeInteger(m.got) && m.got >= 0, 'Invalid resume');
       l.outbox = (l.outbox ?? []).filter(f => f.seq > m.got);
@@ -1528,16 +1839,15 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       check(member, 'Join fully first');
       if (!certificate) await roomCertificate();
       check(member && certificate, 'Join fully first');
-      check(!away.size, `Reconnecting to ${[...away.values()].map(r => r.name).join(', ')}; invite again once they are back.`);
       const slots = pending.size + queue.length + Number(!!admission);
-      check(live().length + slots < 7 && reserved.size + slots < 256,
+      check(places() + slots < 7 && reserved.size + slots < 256,
         'No free invitation slots; cancel an unused invitation or wait for room capacity');
       const l = connect();
       l.invite = randomUUID();
       l.number = String(++serial);
       pending.set(l.invite, l);
       const sdp = await l.ready;
-      if (!pending.has(l.invite) || live().length >= 7 || reserved.size >= 256) {
+      if (!pending.has(l.invite) || places() >= 7 || reserved.size >= 256) {
         close(l);
         throw Error('Invitation cancelled or room full');
       }
@@ -1623,7 +1933,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       check(![...queue.map(p => p.name), admission?.guestName].some(n => n && key(n) === key(data.name)),
         'A participant with that display name is still joining from an earlier attempt. Wait about a minute for it to time out, then run this accept command again.');
       const slots = queue.length + Number(!!admission);
-      check(live().length + slots < 7 && reserved.size + slots < 256, 'Room full');
+      check(places() + slots < 7 && reserved.size + slots < 256, 'Room full');
       check(data.refresh === true || (!slots && l.snapshot === snapshot()),
         'This guest needs updated Agent Chat for overlapping or changed rosters');
       check(typeof data.sdp === 'string', 'Missing answer description');
@@ -1664,7 +1974,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         return {restored: false, member};
       }
       const valid = saved.v === 2 && id(saved.room) && id(saved.me) && typeof saved.name === 'string' && LEVELS.includes(saved.permission) &&
-        validTaken(saved.reserved) && saved.certificate && Array.isArray(saved.links) && saved.links.length <= 7 && Array.isArray(saved.inbox);
+        validTaken(saved.reserved) && saved.certificate && Array.isArray(saved.links) && saved.links.length <= 14 && Array.isArray(saved.inbox);
       if (!valid) { clearState(dir); return {restored: false, member}; }
       try { certificate = loadCertificate(saved.certificate); }
       catch { clearState(dir); return {restored: false, member}; }
@@ -1676,8 +1986,13 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       member = true;
       inbox.push(...saved.inbox.slice(-100));
       dropped = Number.isSafeInteger(saved.dropped) ? saved.dropped : 0;
-      const records = saved.links.filter(r => id(r.peer) && r.peer !== me && typeof r.name === 'string' && validTicket(r.theirs) &&
-        Number.isInteger(r.mine?.port) && typeof r.mine.seed === 'string' && (r.gen === undefined || Number.isSafeInteger(r.gen)) && validSeen(r.seen));
+      const records = saved.links.filter(r => id(r.peer) && r.peer !== me && typeof r.name === 'string' && validSeen(r.seen) &&
+        (r.unlinked === true ? fpOk(r.fp) : validTicket(r.theirs) && Number.isInteger(r.mine?.port) && typeof r.mine.seed === 'string' &&
+          (r.gen === undefined || Number.isSafeInteger(r.gen))));
+      if (typeof saved.claimed === 'string') myClaim = saved.claimed;
+      for (const t of Array.isArray(saved.departed) ? saved.departed.slice(-64) : [])
+        if (id(t?.peer) && (t.local === true || (typeof t.sig === 'string' && typeof t.cert === 'string' && Number.isSafeInteger(t.at))))
+          departedIds.set(t.peer, t.local === true ? {local: true} : {at: t.at, sig: t.sig, cert: t.cert});
       if (records.length) restoring = records.map(r => r.name);
       else proveOnceResumed();
       for (const r of records) {

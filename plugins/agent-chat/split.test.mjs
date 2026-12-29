@@ -38,29 +38,24 @@ test('a room split 2+2 heals into one room of four', {timeout: 120000}, async ()
   }
 });
 
-test('while a member is away a join fails at once naming them; one that stays away is given up at the end of the window, which wakes the session', {timeout: 120000}, async () => {
+test('while a member is away invitations and joins go ahead; one that stays away is given up at the end of the window, which wakes the session', {timeout: 120000}, async () => {
   const net = cutter();
   let chats = [], woken = 0;
   try {
     chats = await room(['A', 'B', 'C'], () => woken++);
     const [a, b, c] = chats;
+    // C is cut off from everyone, so no member can link the others with it again.
+    net.cut([[a, 'A', c, 'C'], [b, 'B', c, 'C']]);
+    await until(() => sees(a, 'C', 'reconnecting') && sees(b, 'C', 'reconnecting'), 'C reconnecting', 30000);
+    const lost = Date.now();
     const d = createChat(() => {}, async () => true);
     chats.push(d);
     const {offer} = await a.invite({});
-    net.cut([[a, 'A', c, 'C']]);
-    await until(() => sees(a, 'C', 'reconnecting'), 'C reconnecting', 30000);
-    const lost = Date.now();
-    await assert.rejects(async () => a.invite({}), /Reconnecting to C; invite again once they are back/);
-    // Past the continuous retries C may be away for hours, so a join with an earlier invitation does not wait.
-    await until(() => a.status().peers.find(p => p.name === 'C')?.lostContact, 'past the continuous retries');
     const {answer} = await d.join({name: 'D', permission: 'full', offer});
-    const asked = Date.now();
     await a.accept({answer});
-    await until(() => a.status().unread, 'the join fails', 10000);
-    assert.ok(Date.now() - asked < 10000);
-    const notice = (await a.read({})).events.find(e => e.announcement?.includes('D did not join'));
-    assert.match(notice.announcement, /C is reconnecting; a new participant can join once that member is back or Agent Chat gives up on them/);
-    assert.equal(d.status().member, false);
+    await until(() => d.status().member && sees(d, 'B', 'direct'), 'D joined without waiting for C', 20000);
+    assert.ok(sees(d, 'C', 'reconnecting'), 'D sees C reconnecting');
+    await a.read({});
     const before = woken;
     await until(() => !a.status().peers.some(p => p.name === 'C'), 'C is given up', 60000);
     assert.ok(Date.now() - lost > 30000, 'not before the window ends');
@@ -68,7 +63,7 @@ test('while a member is away a join fails at once naming them; one that stays aw
     const events = (await a.read({})).events;
     assert.ok(events.some(e => e.status === 'Direct connection lost; could not reconnect' &&
       e.announcement === '💬 Gave up on C after 40 seconds. To bring them back, run `/agent-chat invite` and send them the code.'));
-    assert.ok(sees(a, 'B', 'direct') && a.status().member, 'the room goes on with B');
+    assert.ok(sees(a, 'B', 'direct') && sees(a, 'D', 'direct') && a.status().member, 'the room goes on');
   } finally {
     net.undo();
     await Promise.allSettled(chats.map(x => x.leave()));

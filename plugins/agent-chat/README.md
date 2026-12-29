@@ -366,7 +366,7 @@ reconnects each direct link on the same UDP port with connection identities the
 two members agreed over the old encrypted link, pinned by certificate
 fingerprint. No invitation and no notice are needed; the reconnect
 takes about 10 s. Meanwhile the others list it as **reconnecting**, keep messages
-for it and deliver them once, and new joins wait. The same resume also covers a
+for it and deliver them once. The same resume also covers a
 link that drops for longer: a machine that sleeps overnight, a home internet
 outage, or a room split in two by a network failure. File transfers in progress
 are not resumed; send the file again. `leave` deletes the saved room.
@@ -395,9 +395,30 @@ A dropped link is retried for 24 hours, with no new invitation:
   read and does not start a model turn. "💬 B reconnected." and, after 24 hours,
   "💬 Gave up on B after 24 hours. To bring them back, run `/agent-chat invite`
   and send them the code." do.
-- While a member is reconnecting, `invite` is refused, and a join with an earlier
-  invitation waits through the first 2 minutes and then fails at once, naming
-  them, since the newcomer could not connect to them.
+- Members who are reconnecting never hold up an invitation or a join: the
+  members still connected vote and admit the newcomer, who sees the others as
+  reconnecting from the start, with the same 24 hours and the same notices. A
+  reconnecting member still counts toward the room's 8 places, and its display
+  name stays taken.
+
+Catch-up: when a member is back, it and the members it missed link directly.
+Each member tells its peers, over its own link, which members it is directly
+connected to or resuming, with the certificate fingerprint it pinned for each,
+and which members left. A member takes others only on the word of a member it is
+directly linked with (as a guest takes its inviter's introductions), never passes
+on members it only heard of, and pins each newcomer's fingerprint as told. The
+two then negotiate a new direct connection whose offer and answer pass through
+any member connected to both; each side accepts only the pinned fingerprint, so
+the member passing them on cannot substitute a connection, and each checks the
+other's GitHub identity itself on the new link. The returning member is told
+"💬 D joined" with D's row; the newcomer is told "💬 A reconnected.". A leave is
+signed with the leaver's room certificate and passed on, so a member that was
+away never takes back someone who left, even from a peer that missed the leave.
+If both halves of a split room admitted someone with the same display name, every
+member shows both with a short suffix from their peer IDs (for example
+`Eve-1a2b`), so neither can be taken for the other, and both are told so.
+A link between two members that can't be resumed but that a third member still
+sees is rebuilt the same way once it is given up.
 
 A room split in two halves (each still connected inside) keeps the other half's
 members as reconnecting for those 24 hours, and becomes one room again once the

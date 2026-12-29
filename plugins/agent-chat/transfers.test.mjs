@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-// Short windows: 400 ms idle, 3 s for every approval.
-process.env.AGENT_CHAT_TEST_TRANSFER_MS = '400,3000';
+// Short windows: 1 s idle, 6 s for every approval (margins for a busy machine).
+process.env.AGENT_CHAT_TEST_TRANSFER_MS = '1000,6000';
 const { transfers } = await import('./transfers.mjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -48,7 +48,7 @@ function setup(receivers, {copy} = {}) {
 // Astra review 6: a receiver that approved at once armed its 30 s idle timer, while the sender waits up to 90 s
 // for every approval before the first byte, so a second approval after 30 s made the first receiver give up.
 test('an early approver waits for a slower one in a group transfer', {timeout: 30000}, async () => {
-  const t = setup([{name: 'Quick', approveAfter: 0}, {name: 'Slow', approveAfter: 1500}]);
+  const t = setup([{name: 'Quick', approveAfter: 0}, {name: 'Slow', approveAfter: 2500}]);
   try {
     const result = await t.send(Buffer.alloc(200 * 1024, 7));
     assert.equal(result.verified, true);
@@ -66,9 +66,9 @@ test('a slow save to a custom folder does not hold the verified acknowledgement'
   const copy = async (...args) => { await slow; const { copyFile } = await import('node:fs/promises'); return copyFile(...args); };
   const t = setup([{name: 'Saver', approveAfter: 0, folder}], {copy});
   try {
-    // The copy takes longer than the 400 ms idle window; the sender still gets its verification.
+    // The copy takes longer than the 1 s idle window; the sender still gets its verification.
     const sent = t.send(Buffer.alloc(64 * 1024, 1));
-    const result = await Promise.race([sent, sleep(1500).then(() => 'timed out')]);
+    const result = await Promise.race([sent, sleep(3000).then(() => 'timed out')]);
     assert.equal(result?.verified, true, 'verified while the copy is still running');
     assert.equal(existsSync(join(folder, 'report.bin')), false);
     assert.equal(t.receivers[0].files.list().length, 1, 'still recoverable while saving');
