@@ -344,6 +344,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       identity: (ident.enabled && statement) || null, ...(isMine(ownerOf(l)) && {about}), ...(nameSeq && certificate && {named: namedStatement()})};
   }
   // A rename, signed with this chat's room certificate: the chosen name (before any suffix) and its number.
+  // The form of a suffix given to tell two same-name members apart, which no one may choose by renaming.
+  const suffixForm = value => /-(?:[0-9a-f]{4}|[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.test(value);
   const nameBody = (peer, value, seq) => JSON.stringify(['name', 1, room, peer, value, seq]);
   function namedStatement() {
     const value = myClaim ?? name;
@@ -357,6 +359,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     let value;
     try {
       value = agentName(n.name);
+      if (suffixForm(value)) return;
       const cert = new X509Certificate(n.cert);
       if (cert.fingerprint256 !== liveFingerprint(l.pc) || !verify('sha256', Buffer.from(nameBody(l.peer, value, n.seq)), cert.publicKey, Buffer.from(n.sig, 'base64'))) return;
     } catch { return; }
@@ -879,16 +882,18 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     departedIds.delete(peer);
     return false;
   }
-  // Two members admitted with the same name in the two halves of a split room: once both are linked or resuming
-  // here, neither keeps the plain name; each is shown with a short suffix from its peer ID, so every member shows the
-  // same names and no one can take another's. A member only heard of through catch-up never changes another's
+  // Two members with the same chosen name (admitted in the two halves of a split room, or renamed to it while
+  // apart): once both are linked or resuming here, neither keeps the plain name; each is shown with a short suffix
+  // from its peer ID, so every member shows the same names and no one can take another's. A member only heard of through catch-up never changes another's
   // name: until it links, it alone is shown with a suffix if its name is taken.
   function resolveNames() {
     const established = [{peer: me, self: true, claimed: myClaim ?? name}, ...live(), ...[...away.values()].filter(r => !r.unlinked)]
       .filter(x => claimedOf(x)).sort((a, b) => a.peer < b.peer ? -1 : 1);
     const groups = new Map();
     for (const x of established) groups.set(tag(claimedOf(x)), [...(groups.get(tag(claimedOf(x))) ?? []), x]);
-    const taken = new Set([...groups.keys()]);
+    // Names two members chose are suffixed first, so a name chosen alone (on joining or by a rename) can never land
+    // on a suffix shown for someone else; it is suffixed itself if it is taken.
+    const taken = new Set([...groups].filter(([, g]) => g.length > 1).map(([k]) => k));
     const suffixed = x => {
       const parts = Array.from(graphemes.segment(claimedOf(x)), p => p.segment);
       let value;
@@ -900,7 +905,12 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       return value;
     };
     const shown = new Map();
-    for (const group of groups.values()) for (const x of group) shown.set(x, group.length > 1 ? suffixed(x) : claimedOf(x));
+    for (const group of groups.values()) if (group.length > 1) for (const x of group) shown.set(x, suffixed(x));
+    for (const [k, [x, ...more]] of groups) {
+      if (more.length) continue;
+      if (taken.has(k)) shown.set(x, suffixed(x));
+      else { taken.add(k); shown.set(x, claimedOf(x)); }
+    }
     for (const r of [...away.values()].filter(r => r.unlinked).sort((a, b) => a.peer < b.peer ? -1 : 1)) {
       if (!claimedOf(r)) continue;
       if (taken.has(tag(claimedOf(r)))) shown.set(r, suffixed(r));
@@ -1902,6 +1912,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       check(!admission, 'Someone is joining right now. Try again when that finishes.');
       const value = agentName(requested);
       check(tag(value) !== tag(myClaim ?? name), `Your display name is already ${name}.`);
+      check(!suffixForm(value), 'Names ending in a hyphen and 4 or 8 hex digits are kept for telling two participants with the same name apart. Choose another name.');
       const others = [...live(), ...away.values()];
       check(!others.some(l => [l.name, claimedOf(l)].some(v => v && tag(v) === tag(value))), inUse);
       const old = others.filter(l => !l.unlinked && !l.renames).map(l => l.name);

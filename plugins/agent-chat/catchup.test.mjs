@@ -95,6 +95,7 @@ test('a participant renames itself; a name in use or invalid is refused, and the
     await assert.rejects(a.rename({name: 'B'}), /in use by a connected participant/);
     await assert.rejects(a.rename({name: '-bad'}), /Use a display name/);
     await assert.rejects(a.rename({name: 'A'}), /already A/);
+    await assert.rejects(a.rename({name: 'B-1a2b'}), /kept for telling two participants/);
     const done = await a.rename({name: 'Zed'});
     assert.deepEqual([done.name, done.previous], ['Zed', 'A']);
     await until(() => sees(b, 'Zed', 'direct') && sees(c, 'Zed', 'direct'), 'everyone sees the new name');
@@ -158,6 +159,35 @@ test('two members that take the same new name while apart are both told apart, t
     });
     await until(agreed, 'both suffixed everywhere', 60000);
     for (const x of [a, c]) assert.ok((await x.read({})).events.some(e => e.status === 'Display name changed'), 'each is told');
+  } finally {
+    net.undo();
+    await Promise.allSettled(chats.map(x => x.leave()));
+  }
+});
+
+test('a rename to a name a newcomer took in the other half of a split: both are told apart, the same way everywhere', {timeout: 180000}, async () => {
+  const net = cutter();
+  let chats = [];
+  try {
+    chats = await room(['A', 'B', 'C', 'D']);
+    const [a, b, c, d] = chats;
+    net.cut([[a, 'A', c, 'C'], [a, 'A', d, 'D'], [b, 'B', c, 'C'], [b, 'B', d, 'D']]);
+    await until(() => ['C', 'D'].every(n => sees(a, n, 'reconnecting') && sees(b, n, 'reconnecting')) &&
+      ['A', 'B'].every(n => sees(c, n, 'reconnecting') && sees(d, n, 'reconnecting')), 'split in two', 40000);
+    const e = await admit(a, 'E');
+    chats.push(e);
+    // C's half has not heard of E, so C may take the name.
+    await c.rename({name: 'E'});
+    await Promise.all(chats.map(x => x.read({})));
+    net.restore();
+    const cId = c.status().me, eId = e.status().me;
+    await until(() => chats.every(x => x.status().peers.filter(p => p.member && p.direct && !p.reconnecting).length === 4), 'one room of five', 90000);
+    await until(() => chats.every(x => {
+      const s = x.status();
+      const nameOf = id => id === s.me ? s.name : s.peers.find(p => p.peer === id)?.name;
+      return nameOf(eId) === `E-${eId.slice(0, 4)}` && nameOf(cId) === `E-${cId.slice(0, 4)}`;
+    }), 'both told apart everywhere', 30000);
+    for (const x of [c, e]) assert.ok((await x.read({})).events.some(v => v.status === 'Display name changed' && !v.peer), 'each is told');
   } finally {
     net.undo();
     await Promise.allSettled(chats.map(x => x.leave()));
