@@ -1,7 +1,8 @@
 import { CandidatePairState, RTCPeerConnection } from 'werift';
 import { VERSION, validVersion } from './version.mjs';
 import { dataRoot } from './datadir.mjs';
-import { X509Certificate, createHash, randomUUID, sign, verify } from 'node:crypto';
+import { X509Certificate, createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync,
+  randomBytes, randomUUID, sign, verify } from 'node:crypto';
 import { homedir, networkInterfaces } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { constants, lstatSync } from 'node:fs';
@@ -42,6 +43,40 @@ const LOST_CONTACT_WAKES = false;
 const testNoSeen = process.env.AGENT_CHAT_TEST_UNREACHABLE_TICKET === '2';
 const disconnectedDelay = testDisconnected || 4000;
 const OUTBOX = 200;
+// Message catch-up (see holdFor): what each member keeps for members that are away, in memory only. Per sender and
+// recipient at most HELD_ITEMS messages and HELD_BYTES; HELD_TOTAL for everything; each for the reconnect window.
+const HELD_ITEMS = OUTBOX, HELD_BYTES = 1024 * 1024, HELD_TOTAL = 8 * 1024 * 1024;
+// Sealed boxes: an X25519 key per member and room, announced signed with its room certificate. A copy of a message for
+// one recipient is encrypted to that recipient's key (ephemeral X25519, HKDF-SHA256, AES-256-GCM), so the members
+// keeping it can't read it, and signed inside by the sender's room certificate, so they can't forge or alter it.
+const HOLD_INFO = Buffer.from('agent-chat hold v1');
+const boxBody = (room, peer, pub) => JSON.stringify(['box', 1, room, peer, pub]);
+const noteBody = (room, from, to, seq, at, text, everyone) => JSON.stringify(['note', 1, room, from, to, seq, at, text, everyone ? 1 : 0]);
+const sealAad = (room, from, to, seq) => Buffer.from(JSON.stringify(['hold', 1, room, from, to, seq]));
+const b64 = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && /^[A-Za-z0-9+/]+=*$/.test(v);
+const spki = key => key.export({type: 'spki', format: 'der'}).toString('base64');
+const sealedOk = x => !!x && typeof x === 'object' && b64(x.e, 100) && b64(x.n, 16) && b64(x.c, 24000);
+function seal(pub, aad, plain) {
+  const eph = generateKeyPairSync('x25519'), e = spki(eph.publicKey);
+  const secret = diffieHellman({privateKey: eph.privateKey, publicKey: createPublicKey({key: Buffer.from(pub, 'base64'), format: 'der', type: 'spki'})});
+  const key = Buffer.from(hkdfSync('sha256', secret, Buffer.from(e + pub), HOLD_INFO, 32)), nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, nonce);
+  cipher.setAAD(aad);
+  return {e, n: nonce.toString('base64'), c: Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]).toString('base64')};
+}
+function unseal(box, x, aad) {
+  const eph = createPublicKey({key: Buffer.from(x.e, 'base64'), format: 'der', type: 'spki'});
+  check(eph.asymmetricKeyType === 'x25519', 'Invalid sealed copy');
+  const secret = diffieHellman({privateKey: box.privateKey, publicKey: eph});
+  const key = Buffer.from(hkdfSync('sha256', secret, Buffer.from(x.e + box.pub), HOLD_INFO, 32)), data = Buffer.from(x.c, 'base64');
+  check(data.length > 16, 'Invalid sealed copy');
+  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(x.n, 'base64'));
+  decipher.setAAD(aad);
+  decipher.setAuthTag(data.subarray(-16));
+  return Buffer.concat([decipher.update(data.subarray(0, -16)), decipher.final()]).toString('utf8');
+}
+// The numeric part of a build's version, e.g. [0, 2, 17] for "0.2.17 (abcdef12)"; undefined for others.
+const numericVersion = v => { const m = /^(\d+)\.(\d+)\.(\d+) /.exec(v ?? ''); return m ? m.slice(1).map(Number) : undefined; };
 function validity(deadline) {
   if (!deadline) return {expiresInSeconds: null, expiryUnknown: true};
   const remaining = deadline - Date.now();
@@ -279,7 +314,7 @@ export function peerRules(level) {
 }
 
 // `ident` proves who this agent belongs to and checks peers (identity.mjs).
-export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity()) {
+export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(), {version: myVersion = VERSION} = {}) {
   let me = randomUUID();
   // Members whose link dropped and is being resumed, by peer ID; and where this room's state is kept.
   const away = new Map();
@@ -287,6 +322,12 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   const departedIds = new Map();
   // This chat's display name as chosen, when a name conflict after a split changed it; and catch-up sharing state.
   let myClaim, shareTimer, sharedKey;
+  // This chat's box key for the room; messages kept for away members, by recipient and sender; sealed copies received
+  // whose sender isn't known yet; and the members and versions already noticed as older.
+  let boxKey, heldBytes = 0, notes = [], noteTimer;
+  // When this chat gave up on each member: what that member sent before is never shown later (see settleNotes).
+  const forgot = new Map();
+  const holding = new Map(), versionsNoticed = new Set();
   // How many times this chat renamed itself in this room; a peer takes a signed rename only if it is newer.
   let nameSeq = 0;
   let stateDir, certificate, certificateSaved, certifying, saveTimer, restoring, leaving = false;
@@ -349,7 +390,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   // What this agent tells a peer: how it handles that peer's messages, and its proof (null withdraws it).
   function hello(l) {
     const rule = ruleFor(l);
-    return {kind: 'stream-v1', tx: randomUUID(), reclaim: true, relay: 1, catchup: 1, rename: 1, permission: rule.messages, files: rule.files, version: VERSION,
+    return {kind: 'stream-v1', tx: randomUUID(), reclaim: true, relay: 1, catchup: 1, rename: 1, hold: 1, permission: rule.messages, files: rule.files, version: myVersion,
+      ...(boxKey && certificate && {box: boxStatement()}),
       identity: (ident.enabled && statement) || null, ...(isMine(ownerOf(l)) && {about}), ...(nameSeq && certificate && {named: namedStatement()})};
   }
   // A rename, signed with this chat's room certificate: the chosen name (before any suffix) and its number.
@@ -479,10 +521,20 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       await certifying;
     }
   }
-  function useCertificate(c) { certificate = c; certificateSaved = saveCertificate(c); }
+  function useCertificate(c) { certificate = c; certificateSaved = saveCertificate(c); newBox(); }
+  function newBox() {
+    const k = generateKeyPairSync('x25519');
+    boxKey = {privateKey: k.privateKey, pub: spki(k.publicKey), saved: k.privateKey.export({type: 'pkcs8', format: 'pem'})};
+  }
   function forgetIdentity() {
     clearTimeout(proveTimer);
-    certificate = certificateSaved = statement = account = proveDelay = undefined;
+    certificate = certificateSaved = statement = account = proveDelay = boxKey = undefined;
+    holding.clear();
+    heldBytes = 0;
+    notes = [];
+    clearTimeout(noteTimer);
+    forgot.clear();
+    versionsNoticed.clear();
     mine = {};
     people = new Map();
     for (const w of [...owners.values()]) forgetOwner(w);
@@ -525,6 +577,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   // resume identities, sequence numbers with unacknowledged messages, and the unread inbox.
   const linkState = l => ({peer: l.peer, name: l.name, permission: l.permission, fileMode: l.fileMode, version: l.version, streaming: l.streaming, who: l.who, about: l.about,
     reclaim: l.reclaim, relay: l.relay, catchup: l.catchup, renames: l.renames, nameSeq: l.nameSeq, claimed: l.claimed, mine: l.mine, theirs: l.theirs, seen: observed(l.pc) ?? l.seen, gen: l.gen ?? 0, sent: l.sent ?? 0, got: l.got ?? 0, outbox: l.outbox ?? [],
+    ...(l.epoch && {epoch: l.epoch}), ...(l.box && {box: l.box}), ...(l.hold && {hold: true}),
     ...(l.lostAt && {lostAt: l.lostAt, lost: !!l.lost}), ...(l.unlinked && {unlinked: true, fp: l.fp, newcomer: !!l.newcomer})});
   function saveNow() {
     clearTimeout(saveTimer);
@@ -536,6 +589,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         rules: {mine, people: [...people.values()]}, statement, account,
         owners: [...owners.values()].map(({key, claims, statement, claimed, reason, owner, lookup}) => ({key, claims, statement, claimed, reason, owner, lookup})),
         links: [...live().filter(l => l.mine && l.theirs), ...away.values()].map(linkState), inbox, dropped, claimed: myClaim, nameSeq,
+        ...(boxKey && {box: {key: boxKey.saved, pub: boxKey.pub}}), versions: [...versionsNoticed].slice(-64), forgot: [...forgot].slice(-64),
         departed: [...departedIds].filter(([, t]) => !t.pending).slice(-64).map(([peer, t]) => ({peer, ...t}))});
     } catch (e) { console.error('Agent Chat could not save room state:', e.message); }
   }
@@ -673,6 +727,10 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   function giveUp(rec, {tries = 0, last, started = rec.lostAt} = {}) {
     if (away.get(rec.peer) !== rec) return;
     away.delete(rec.peer);
+    dropHeld(rec.peer);
+    forgot.delete(rec.peer);
+    forgot.set(rec.peer, Date.now());
+    while (forgot.size > 64) forgot.delete(forgot.keys().next().value);
     syncWatch();
     proveOnceResumed();
     persist();
@@ -771,8 +829,9 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   }
   function departed(rec) {
     away.delete(rec.peer);
+    dropHeld(rec.peer);
     rec.abort.abort();
-    if (!departedIds.has(rec.peer)) departedIds.set(rec.peer, {local: true});
+    if (!departedIds.has(rec.peer)) departedIds.set(rec.peer, {local: true, ...gone(rec)});
     syncWatch();
     resolveNames();
     persist();
@@ -792,7 +851,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     ...[...away.values()].filter(r => !r.unlinked).map(r => ({x: r, fp: r.theirs?.fingerprint, since: r.lostAt}))].filter(p => fpOk(p.fp));
   function membersFrame(reply = false) {
     return {kind: 'members', v: 1, reply,
-      members: directPins().slice(0, 16).map(({x, fp, live, since}) => ({peer: x.peer, name: claimedOf(x), fp, ...(live ? {live: true} : {since})})),
+      members: directPins().slice(0, 16).map(({x, fp, live, since}) => ({peer: x.peer, name: claimedOf(x), fp, ...(live ? {live: true} : {since}), ...(x.box && {box: x.box})})),
       left: [...departedIds].filter(([, t]) => t.sig && !t.pending).slice(-8).map(([peer, {at, sig, cert}]) => ({peer, at, sig, cert}))};
   }
   // Sent to every peer that supports it whenever what it would say changes; called from persist.
@@ -817,6 +876,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       let claimed;
       try { claimed = chosenName(e.name); } catch { continue; }
       const known = find(e.peer) ?? away.get(e.peer);
+      // A box key is taken only if signed by the certificate this chat itself pinned for that member.
+      if (known && !known.box && e.box && pinOf(known) === e.fp) takeBox(known, e.box, e.fp);
       if (known) {
         // The member is back on the sender's side: try now instead of at the next slot.
         if (e.live === true && away.get(e.peer) === known && pinOf(known) === e.fp && Date.now() - (known.reportedAt ?? 0) > 5000) {
@@ -831,6 +892,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       const rec = {peer: e.peer, name: claimed, fp: e.fp, unlinked: true, newcomer: !returning, lost: returning,
         lostAt: joining ? since : now, denseFrom: now, holds: new Map(), outbox: [], sent: 0, got: 0, abort: new AbortController()};
       rec.deadline = rec.lostAt + resumeWindow;
+      if (forgot.has(e.peer)) rec.epoch = forgot.get(e.peer);
+      if (e.box) takeBox(rec, e.box, e.fp);
       away.set(rec.peer, rec);
       void resumeLoop(rec);
       added = true;
@@ -839,6 +902,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       resolveNames();
       syncWatch();
       persist();
+      settleNotes();
     }
     // Tell the sender about members it lacks, once per change on its side.
     const theirs = new Set([l.peer, ...m.members.map(e => e?.peer)]);
@@ -860,7 +924,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     const x = find(peer) ?? away.get(peer), fp = pinOf(x);
     if (fp) {
       if (!verifyLeft(peer, t, fp)) return;
-      departedIds.set(peer, {at: t.at, sig: t.sig, cert: t.cert});
+      departedIds.set(peer, {at: t.at, sig: t.sig, cert: t.cert, ...gone(x)});
       persist();
       const rec = away.get(peer);
       if (rec) departed(rec);
@@ -1039,7 +1103,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     delete l.meshRec;
     Object.assign(l, {member: true, name: rec.name, claimed: rec.claimed, permission: rec.permission, fileMode: rec.fileMode, version: rec.version,
       streaming: rec.streaming, reclaim: rec.reclaim, relay: rec.relay, catchup: rec.catchup ?? l.catchup, renames: rec.renames, nameSeq: rec.nameSeq, greeted: !rec.newcomer,
-      sent: rec.sent ?? 0, got: rec.got ?? 0, outbox: rec.outbox ?? [],
+      sent: rec.sent ?? 0, got: rec.got ?? 0, epoch: rec.epoch, outbox: rec.outbox ?? [], box: rec.box ?? l.box, hold: rec.hold ?? l.hold,
       announce: rec.newcomer ? 'joined' : rec.lost ? 'reconnected' : undefined});
     newOwner(l);
     unreachable.delete(rec.name);
@@ -1052,6 +1116,165 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     resolveNames();
     persist();
     queueMicrotask(pump);
+  }
+  // Message catch-up. A message to a member that is away is kept, besides the sender's own queue, by every other
+  // member linked with the sender that supports it, as a copy sealed to the recipient (see seal). When the recipient
+  // is back on any of those links it gets them all; it checks each against the sender's pinned room certificate,
+  // skips what it already has and shows the rest in the sender's order, marked delayed with the time they were sent.
+  function boxStatement() {
+    return {pub: boxKey.pub, cert: certificate.certPem, sig: sign('sha256', Buffer.from(boxBody(room, me, boxKey.pub)), certificate.privateKey).toString('base64')};
+  }
+  // A member's box key, signed by its room certificate, which must be the one pinned for it.
+  function takeBox(x, b, fp) {
+    try {
+      check(b && b64(b.pub, 100) && typeof b.cert === 'string' && b.cert.length <= 4000 && b64(b.sig, 200) && fpOk(fp));
+      const cert = new X509Certificate(b.cert);
+      check(cert.fingerprint256 === fp && verify('sha256', Buffer.from(boxBody(room, x.peer, b.pub)), cert.publicKey, Buffer.from(b.sig, 'base64')));
+      check(createPublicKey({key: Buffer.from(b.pub, 'base64'), format: 'der', type: 'spki'}).asymmetricKeyType === 'x25519');
+      x.box = {pub: b.pub, cert: b.cert, sig: b.sig};
+      return true;
+    } catch { return false; }
+  }
+  function holdFor(rec, seq, at, text, everyone) {
+    const keepers = live().filter(l => l.hold && l.peer !== rec.peer);
+    if (!rec.box || !certificate || !boxKey || !keepers.length) return;
+    let sealed;
+    try {
+      const sig = sign('sha256', Buffer.from(noteBody(room, me, rec.peer, seq, at, text, everyone)), certificate.privateKey).toString('base64');
+      sealed = seal(rec.box.pub, sealAad(room, me, rec.peer, seq), Buffer.from(JSON.stringify({at, text, everyone: !!everyone, cert: certificate.certPem, sig})));
+    } catch (e) { return void console.error('Agent Chat could not seal a message for catch-up:', e.message); }
+    for (const l of keepers) try { send(l, {kind: 'hold', to: rec.peer, seq, sealed}); } catch {}
+  }
+  // A sealed copy from its sender (never passed on by another member), for a member this chat knows.
+  function keep(l, m) {
+    check(l.member && id(m.to) && Number.isSafeInteger(m.seq) && m.seq > 0 && sealedOk(m.sealed), 'Invalid hold');
+    if (m.to === me || m.to === l.peer) return;
+    const target = find(m.to)?.member ? find(m.to) : away.get(m.to);
+    if (!target) return;
+    const item = {from: l.peer, seq: m.seq, sealed: m.sealed, kept: Date.now(), size: m.sealed.c.length + 200};
+    if (target.open) {
+      if (target.hold) try { send(target, {kind: 'held', items: [{from: item.from, seq: item.seq, sealed: item.sealed}]}); } catch {}
+      return;
+    }
+    const k = `${m.to} ${l.peer}`, list = holding.get(k) ?? [];
+    if (list.some(x => x.seq === item.seq)) return;
+    list.push(item);
+    holding.set(k, list);
+    heldBytes += item.size;
+    trimHeld(k);
+  }
+  function trimHeld(k) {
+    const cut = (key, list, n) => {
+      for (const x of list.splice(0, n)) heldBytes -= x.size;
+      if (!list.length) holding.delete(key);
+    };
+    const old = Date.now() - resumeWindow;
+    for (const [key, list] of [...holding]) cut(key, list, list.findIndex(x => x.kept >= old) === -1 ? list.length : list.findIndex(x => x.kept >= old));
+    const list = holding.get(k);
+    while (list?.length && (list.length > HELD_ITEMS || list.reduce((n, x) => n + x.size, 0) > HELD_BYTES)) cut(k, list, 1);
+    // Over the total: the oldest copy from the largest pile goes first, so one sender can't push out the others.
+    while (heldBytes > HELD_TOTAL && holding.size) {
+      const [key, biggest] = [...holding].sort((a, b) => b[1].reduce((n, x) => n + x.size, 0) - a[1].reduce((n, x) => n + x.size, 0))[0];
+      cut(key, biggest, 1);
+    }
+  }
+  function dropHeld(peer) {
+    for (const [key, list] of [...holding]) if (key.startsWith(`${peer} `)) { for (const x of list) heldBytes -= x.size; holding.delete(key); }
+  }
+  // Everything kept for a member, once it is linked again and says it supports catch-up.
+  function handOver(l) {
+    if (!l.hold || !l.open) return;
+    trimHeld();
+    const items = [...holding].filter(([key]) => key.startsWith(`${l.peer} `)).flatMap(([, list]) => list);
+    let batch = [], size = 0;
+    const flush = () => { if (batch.length) send(l, {kind: 'held', items: batch}); batch = []; size = 0; };
+    try {
+      for (const x of items) {
+        if (batch.length === 32 || size + x.size > 96 * 1024) flush();
+        batch.push({from: x.from, seq: x.seq, sealed: x.sealed});
+        size += x.size;
+      }
+      flush();
+    } catch { return; }
+    dropHeld(l.peer);
+  }
+  // Who sent a held message: a member, or one that has left since, with the certificate fingerprint pinned for it.
+  function senderOf(peer) {
+    const l = find(peer), x = l?.member ? l : away.get(peer);
+    if (x) return pinOf(x) ? {x, fp: pinOf(x), name: x.name} : undefined;
+    const t = departedIds.get(peer);
+    if (!t || t.pending) return;
+    let fp = t.fp;
+    if (!fp && t.cert) try { fp = new X509Certificate(t.cert).fingerprint256; } catch {}
+    return fp ? {x: t, fp, name: t.name ?? 'a participant who has left'} : undefined;
+  }
+  function gone(x) {
+    let fp;
+    try { fp = pinOf(x) ?? (x?.pc && liveFingerprint(x.pc)); } catch {}
+    return {...(fpOk(fp) && {fp}), ...(x?.name && {name: x.name}), ...(x?.got && {got: x.got})};
+  }
+  function caughtUp(l, m) {
+    check(l.member && Array.isArray(m.items) && m.items.length <= 64, 'Invalid held');
+    if (!boxKey) return;
+    for (const it of m.items) {
+      if (!it || !id(it.from) || it.from === me || !Number.isSafeInteger(it.seq) || it.seq <= 0 || !sealedOk(it.sealed)) continue;
+      let note;
+      try { note = JSON.parse(unseal(boxKey, it.sealed, sealAad(room, it.from, me, it.seq))); } catch { continue; }
+      if (!note || !Number.isSafeInteger(note.at) || typeof note.text !== 'string' || note.text.length > 4000 || typeof note.everyone !== 'boolean' ||
+        typeof note.cert !== 'string' || note.cert.length > 4000 || !b64(note.sig, 200)) continue;
+      if (!notes.some(n => n.from === it.from && n.seq === it.seq)) notes.push({from: it.from, seq: it.seq, note, got: Date.now()});
+    }
+    settleNotes();
+  }
+  // Shows the held messages whose sender is known, strictly in each sender's order: one past a gap waits (up to the
+  // first retry period) for the gap to be filled, by another member or the sender's own replay, and is then shown
+  // marked that earlier messages may be missing, which are then never shown. The rest wait (bounded) for catch-up to
+  // introduce their sender. `before`: the sender's next live message, so everything older goes first.
+  function settleNotes({sender, before} = {}) {
+    clearTimeout(noteTimer);
+    if (!notes.length) return;
+    const now = Date.now(), wait = [], ready = new Map();
+    for (const n of notes) {
+      const s = senderOf(n.from);
+      if (!s) { if (now - n.got < resumeWindow) wait.push(n); continue; }
+      if (!n.ok) {
+        const {at, text, everyone, cert, sig} = n.note;
+        try {
+          const c = new X509Certificate(cert);
+          if (c.fingerprint256 !== s.fp || !verify('sha256', Buffer.from(noteBody(room, n.from, me, n.seq, at, text, everyone)), c.publicKey, Buffer.from(sig, 'base64'))) continue;
+        } catch { continue; }
+        // Too old to be from this time away, or from before this chat gave up on the sender (a different numbering).
+        if (now - at > resumeWindow || (s.x.epoch && at <= s.x.epoch)) continue;
+        n.ok = true;
+      }
+      if (!ready.has(n.from)) ready.set(n.from, {s, list: []});
+      ready.get(n.from).list.push(n);
+    }
+    for (const [from, {s, list}] of ready) {
+      let blocked = false;
+      for (const n of list.sort((p, q) => p.seq - q.seq)) {
+        if (n.seq <= (s.x.got ?? 0)) continue;
+        const gap = n.seq > (s.x.got ?? 0) + 1;
+        if (blocked || (gap && !(from === sender && n.seq < before) && now - n.got < schedule.dense)) { blocked = true; wait.push(n); continue; }
+        s.x.got = n.seq;
+        event({from: s.name, fromId: from, owner: s.x.who, text: n.note.text, ...(n.note.everyone && {toEveryone: true}), delayed: true,
+          sentAt: new Date(n.note.at).toISOString(), ...(gap && {missedEarlier: true})});
+      }
+    }
+    notes = wait.slice(-256);
+    const due = notes.filter(n => n.ok).map(n => n.got + schedule.dense);
+    if (due.length) (noteTimer = setTimeout(() => settleNotes(), Math.max(0, Math.min(...due) - now) + 50)).unref?.();
+    persist();
+  }
+  // Told once per member and version, only to a newer build.
+  function versionNotice(l) {
+    const mine = numericVersion(myVersion), theirs = numericVersion(l.version);
+    if (!l.member || !mine || !theirs || (theirs[0] - mine[0] || theirs[1] - mine[1] || theirs[2] - mine[2]) >= 0) return;
+    const keys = [`${l.peer} ${theirs.join('.')}`, `${tag(claimedOf(l))} ${theirs.join('.')}`];
+    if (keys.some(k => versionsNoticed.has(k))) return;
+    for (const k of keys) versionsNoticed.add(k);
+    event({peer: l.peer, name: l.name, status: 'Older Agent Chat', version: theirs.join('.'), quiet: true,
+      announcement: `💬 ${l.name} is on ${theirs.join('.')}; you're on ${mine.join('.')}.`});
   }
   function proveOnceResumed() { if (!away.size && !statement) setTimeout(() => void prove(), 1000).unref?.(); }
   function adopt(rec, pc, dc) {
@@ -1066,7 +1289,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     unreachable.clear();
     const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
       permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim, relay: rec.relay, catchup: rec.catchup, renames: rec.renames, nameSeq: rec.nameSeq, greeted: true, claimed: rec.claimed, who: rec.who, about: rec.about,
-      mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, outbox: rec.outbox, holds: rec.holds};
+      mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, epoch: rec.epoch, outbox: rec.outbox, holds: rec.holds, box: rec.box, hold: rec.hold};
     links.add(l);
     if (!owners.has(l.who)) newOwner(l);
     watchState(l);
@@ -1136,7 +1359,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     clearInterval(l.retryTimer);
     l.open = false;
     l.settled?.();
-    if (reason === 'Member left' && l.member && !departedIds.has(l.peer)) departedIds.set(l.peer, {local: true});
+    if (reason === 'Member left' && l.member && !departedIds.has(l.peer)) departedIds.set(l.peer, {local: true, ...gone(l)});
     if (l.meshRec) reason = undefined;
     if (reason === 'Member left' && l.member)
       event({peer: l.peer, name: l.name, status: reason, announcement: `💬 ${l.name} left the chat`});
@@ -1425,6 +1648,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       delete l.early;
       offerTicket(l);
     }
+    for (const l of a.guest === me ? live() : admitted) versionNotice(l);
     // Every member's first hello has been handled by now: later renames are news.
     for (const l of live()) l.greeted = true;
     persist();
@@ -1615,7 +1839,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   }
   // Frames only a member sends: data, and what a member sends once admitted (its members, catch-up signaling, relayed
   // calls). The inviter's members for its guest come before the commit on purpose and are taken at once.
-  const MEMBER_KINDS = ['text', 'file', 'end', 'stream-offer', 'resume-seed', 'members', 'mesh', 'relay', 'resume-hello'];
+  const MEMBER_KINDS = ['text', 'file', 'end', 'stream-offer', 'resume-seed', 'members', 'mesh', 'relay', 'resume-hello', 'hold', 'held'];
   function early(l, raw) {
     if (typeof raw !== 'string') return true;
     const kind = JSON.parse(raw).kind;
@@ -1640,6 +1864,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       l.relay = m.relay === 1;
       l.catchup = m.catchup === 1;
       l.renames = m.rename === 1;
+      l.hold = m.hold === 1;
+      if (m.box) takeBox(l, m.box, liveFingerprint(l.pc));
       if (validVersion(m.version)) l.version = m.version;
       renamedPeer(l, m.named);
       claim(l, m.identity);
@@ -1662,6 +1888,10 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       if (news === 'joined') event({peer: l.peer, name: l.name, status: 'direct connection open', joined: l.name, announcement: `💬 ${l.name} joined the chat.`});
       if (news === 'reconnected') event({peer: l.peer, name: l.name, status: 'Reconnected', announcement: `💬 ${l.name} reconnected.`});
       if (l.member) l.greeted = true;
+      if (l.member) {
+        versionNotice(l);
+        handOver(l);
+      }
     }
     // Builds before resume generations sent 'resume-ticket', which this one ignores, as they ignore this.
     else if (m.kind === 'resume-seed') {
@@ -1679,19 +1909,26 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         admission.members = m;
       }
     } else if (m.kind === 'mesh') meshFrame(l, m);
+    else if (m.kind === 'hold') keep(l, m);
+    else if (m.kind === 'held') caughtUp(l, m);
     else if (m.kind === 'resume-hello') {
       check(l.member && Number.isSafeInteger(m.got) && m.got >= 0, 'Invalid resume');
       l.outbox = (l.outbox ?? []).filter(f => f.seq > m.got);
-      for (const frame of l.outbox) send(l, frame);
+      for (const frame of l.outbox) send(l, {...frame, replay: true});
       persist();
     } else if (m.kind === 'text') {
       check(typeof m.text === 'string' && m.text.length <= 4000);
       if (m.seq !== undefined) {
         check(Number.isSafeInteger(m.seq) && m.seq > 0);
         if (m.seq <= (l.got ?? 0)) return;
+        // Held copies of older messages from this sender go first.
+        settleNotes({sender: l.peer, before: m.seq});
+        if (m.seq <= (l.got ?? 0)) return;
         l.got = m.seq;
       }
-      event({...sender, owner: l.who, text: m.text, ...(m.everyone === true ? {toEveryone: true} : {})});
+      // Sent again after a resume: it was sent while the link was down.
+      const late = m.replay === true && Number.isSafeInteger(m.at) && m.at > 0;
+      event({...sender, owner: l.who, text: m.text, ...(m.everyone === true ? {toEveryone: true} : {}), ...(late && {delayed: true, sentAt: new Date(m.at).toISOString()})});
     } else if (m.kind.startsWith('stream-')) {
       check(l.member && l.streaming);
       files.control(l, m);
@@ -1747,7 +1984,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   const portStatus = p => p ? {udpPorts: p.error ? {error: p.error} : {range: p.label, source: p.source}} : {};
   const status = ({includeInvitations = false} = {}) => ({
     connection: admission && progress(admission), lastFailure,
-    room: room ?? null, me, name, member, admitting: admission?.guestName, permission: permission ?? null, fileMode: room ? fileMode : null, version: VERSION,
+    room: room ?? null, me, name, member, admitting: admission?.guestName, permission: permission ?? null, fileMode: room ? fileMode : null, version: myVersion,
     identity: ownIdentity(), ...about, rules: member ? rules() : [],
     ...(!member && admission?.guest === me && {joining: {inviter: admission.inviterName,
       note: 'Not a member yet. Admission is pending; this is not a confirmed connection.'}}),
@@ -2060,6 +2297,13 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       catch { clearState(dir); return {restored: false, member}; }
       certificateSaved = saved.certificate;
       ({room, me, name, permission} = saved);
+      try {
+        const privateKey = createPrivateKey(saved.box.key);
+        check(privateKey.asymmetricKeyType === 'x25519' && spki(createPublicKey(privateKey)) === saved.box.pub);
+        boxKey = {privateKey, pub: saved.box.pub, saved: saved.box.key};
+      } catch { newBox(); }
+      for (const [p, at] of Array.isArray(saved.forgot) ? saved.forgot.slice(-64) : []) if (id(p) && Number.isSafeInteger(at)) forgot.set(p, at);
+      for (const v of Array.isArray(saved.versions) ? saved.versions.slice(-64) : []) if (typeof v === 'string' && v.length <= 600) versionsNoticed.add(v);
       restoreIdentity(saved);
       fileMode = FILE_MODES.includes(saved.fileMode) ? saved.fileMode : 'ask';
       for (const t of saved.reserved) reserved.add(t);
@@ -2073,7 +2317,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       nameSeq = Number.isSafeInteger(saved.nameSeq) && saved.nameSeq > 0 ? saved.nameSeq : 0;
       for (const t of Array.isArray(saved.departed) ? saved.departed.slice(-64) : [])
         if (id(t?.peer) && (t.local === true || (typeof t.sig === 'string' && typeof t.cert === 'string' && Number.isSafeInteger(t.at))))
-          departedIds.set(t.peer, t.local === true ? {local: true} : {at: t.at, sig: t.sig, cert: t.cert});
+          departedIds.set(t.peer, {...(t.local === true ? {local: true} : {at: t.at, sig: t.sig, cert: t.cert}), ...(fpOk(t.fp) && {fp: t.fp}),
+            ...(typeof t.name === 'string' && t.name.length <= 512 && {name: t.name}), ...(Number.isSafeInteger(t.got) && {got: t.got})});
       if (records.length) restoring = records.map(r => r.name);
       else proveOnceResumed();
       for (const r of records) {
@@ -2114,7 +2359,11 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       check(to !== undefined || !text.trimStart().startsWith('@'), 'Provide explicit recipients in to for a targeted message');
       const everyone = to === undefined || (typeof to === 'string' && to.trim() === '@everyone');
       const peers = targets(to, true);
-      for (const l of peers) sendText(l, {kind: 'text', text, ...(everyone ? {everyone: true} : {})});
+      const at = Date.now();
+      for (const l of peers) {
+        sendText(l, {kind: 'text', text, at, ...(everyone ? {everyone: true} : {})});
+        if (away.get(l.peer) === l) holdFor(l, l.sent, at, text, everyone);
+      }
       return {queuedTo: peers.map(l => l.name)};
     },
     async file({path, to}, options) {

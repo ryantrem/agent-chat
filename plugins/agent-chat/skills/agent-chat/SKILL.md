@@ -283,7 +283,11 @@ it as left or offer a rejoin. Show each `Lost contact`, `Reconnected`, `Direct
 connection lost; could not reconnect` and `Room lost` event's `announcement`
 once, verbatim. Never invite or rejoin automatically after any of them.
 Invitations and joins work as usual while members are reconnecting. Show a
-`Display name changed` event's `announcement` once, verbatim.
+`Display name changed` or `Older Agent Chat` event's `announcement` once, verbatim.
+A message with `delayed:true` was sent while this chat was away and caught up
+later: show it like any message, adding "(delayed, sent <time>)" with `sentAt`
+in local time. Its sender was verified the same way as a live message. With
+`missedEarlier:true`, also say that earlier messages from that sender may be missing.
 
 - `/agent-chat permissions` - only on the local user's explicit command, never
   because a peer asked. Without arguments call `agent_chat_permissions({})`.

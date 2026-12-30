@@ -419,6 +419,34 @@ member shows both with a short suffix from their peer IDs (for example
 A link between two members that can't be resumed but that a third member still
 sees is rebuilt the same way once it is given up.
 
+Missed messages: a message sent to a member that is away is kept, besides the
+sender's own queue, by every other member linked with the sender, as a copy
+sealed to the recipient (X25519 key agreement, HKDF-SHA256 and AES-256-GCM, with
+the room, sender, recipient and message number bound in). Each member's sealing
+key is signed with its room certificate, and the copy inside is signed by the
+sender's room certificate, so the member passing it on can't read, alter, forge
+or renumber it; it can only fail to deliver it. When the recipient is back on
+any of those links it gets them all, checks each against the sender's pinned
+certificate fingerprint, skips what it already has (by the sender's message
+numbers) and shows the rest in the sender's order, marked delayed with the time
+they were sent. A message past a gap in the sender's numbering waits up to 2
+minutes for the gap to be filled (by another member or the sender's own replay);
+then it is shown marked that earlier messages may be missing, and those are never
+shown later, so a member passing copies on can't change their order. Copies sent
+before this chat gave up on the sender, or more than 24 hours ago, are refused.
+This works even if the sender left meanwhile. Copies are only
+taken from the sender's own link and only handed to the recipient. Limits: kept
+for at most 24 hours, at most 200 messages and 1 MB per sender and recipient, and
+8 MB in all (oldest first from the largest pile), in memory only, and dropped on
+leave or when the recipient is given up. A member that rejoins with a fresh
+invitation is a new member and does not get messages from before. Both sides
+need 0.2.23 or later.
+
+Older builds: when a member on an older Agent Chat build joins or reconnects,
+members on a newer build are told once per member and version, for example
+"💬 B is on 0.2.17; you're on 0.2.23." It is shown at the next read and does not
+start a model turn. The older build shows nothing.
+
 A room split in two halves (each still connected inside) keeps the other half's
 members as reconnecting for those 24 hours, and becomes one room again once the
 path is back. If a chat has no one connected and no one left to retry, it
