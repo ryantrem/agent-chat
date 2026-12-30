@@ -29,20 +29,37 @@ test('the answering side takes up a newer generation in place and connects', {ti
   const answering = attempt({me: 'b', peer: 'a', mine: b, theirs: ticket(a, certA), gen: 0, certificate: certB, wait: 15000,
     onGeneration: g => taken.push(g)});
   answering.catch(() => {});
-  // The offering side's first generation reaches the answering side, then that attempt ends without connecting.
-  await new Promise(resolve => setTimeout(resolve, 500));
   const socket = await open();
-  socket.send(check(credentialsAt(b.seed, 1).ufrag), b.port, ip);
-  for (const end = Date.now() + 3000; !taken.length; await new Promise(resolve => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'took up generation 1');
-  socket.close();
-  // The next attempt uses generation 2; the same answering attempt must connect with it.
-  const started = Date.now();
-  const offering = await attempt({me: 'a', peer: 'b', mine: a, theirs: ticket(b, certB), gen: 2, certificate: certA, wait: 5000});
-  const answered = await answering;
-  assert.equal(answered.gen, 2);
-  assert.deepEqual(taken, [1, 2], 'each generation saved before it is answered');
-  assert.ok(Date.now() - started < 3000, `connected in ${Date.now() - started} ms`);
-  await Promise.all([offering.pc.close(), answered.pc.close()]);
+  // Checks the answering side sends after taking up generation 2 that still carry earlier credentials: they could
+  // only fail, and kept the pair from connecting until they had (2.6 s on a host with a second network adapter).
+  const send = dgram.Socket.prototype.send, ufrag = Buffer.from(credentialsAt(b.seed, 2).ufrag);
+  let stale = 0;
+  dgram.Socket.prototype.send = function (msg, ...rest) {
+    let port;
+    try { port = this.address().port; } catch {}
+    if (port === b.port && taken.includes(2) && Buffer.isBuffer(msg) && msg.readUInt16BE(0) === 0x0001 && !msg.includes(ufrag)) stale++;
+    return send.call(this, msg, ...rest);
+  };
+  let offering;
+  // A failed check must not leave a connection open, which would keep this file's process running.
+  try {
+    // The offering side's first generation reaches the answering side, then that attempt ends without connecting.
+    await new Promise(resolve => setTimeout(resolve, 500));
+    socket.send(check(credentialsAt(b.seed, 1).ufrag), b.port, ip);
+    for (const end = Date.now() + 3000; !taken.length; await new Promise(resolve => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'took up generation 1');
+    // The next attempt uses generation 2; the same answering attempt must connect with it.
+    const started = Date.now();
+    offering = await attempt({me: 'a', peer: 'b', mine: a, theirs: ticket(b, certB), gen: 2, certificate: certA, wait: 5000});
+    const answered = await answering;
+    assert.equal(answered.gen, 2);
+    assert.deepEqual(taken, [1, 2], 'each generation saved before it is answered');
+    assert.ok(Date.now() - started < 3000, `connected in ${Date.now() - started} ms`);
+    assert.equal(stale, 0, 'no check with earlier credentials after taking up generation 2');
+  } finally {
+    dgram.Socket.prototype.send = send;
+    socket.close();
+    await Promise.allSettled([offering?.pc.close(), answering.then(x => x.pc.close())]);
+  }
 });
 
 // Test log (restart.test.mjs, 21 s to reconnect): the answering side's own deadline ended its attempt just after it
@@ -55,12 +72,13 @@ test('taking up a newer generation keeps the answering attempt open for the offe
   const answering = attempt({me: 'b', peer: 'a', mine: b, theirs: ticket(a, certA), gen: 0, certificate: certB, wait: 1500,
     latest: Date.now() + 20000, onGeneration: () => {}});
   answering.catch(() => {});
-  // The offering side's attempt starts just before the answering side's own deadline.
-  await new Promise(resolve => setTimeout(resolve, 1300));
-  const offering = await attempt({me: 'a', peer: 'b', mine: a, theirs: ticket(b, certB), gen: 1, certificate: certA, wait: 5000});
-  const answered = await answering;
-  assert.equal(answered.gen, 1);
-  await Promise.all([offering.pc.close(), answered.pc.close()]);
+  let offering;
+  try {
+    // The offering side's attempt starts just before the answering side's own deadline.
+    await new Promise(resolve => setTimeout(resolve, 1300));
+    offering = await attempt({me: 'a', peer: 'b', mine: a, theirs: ticket(b, certB), gen: 1, certificate: certA, wait: 5000});
+    assert.equal((await answering).gen, 1);
+  } finally { await Promise.allSettled([offering?.pc.close(), answering.then(x => x.pc.close())]); }
 });
 
 // It used to listen for its whole wait (12 s in a chat) without a socket, while the offering side gave up.

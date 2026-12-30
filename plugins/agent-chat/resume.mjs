@@ -5,7 +5,7 @@
 // fingerprint, UDP port and candidates. After a restart, or when a link drops, both sides rebuild a connection
 // from those fixed identities on the same ports (whose NAT mappings are still fresh), with no new invitation and
 // nothing relayed. DTLS pins the agreed fingerprints, so only the original members can resume.
-import { RTCCertificate, RTCDtlsTransport, RTCPeerConnection } from 'werift';
+import { CandidatePairState, RTCCertificate, RTCDtlsTransport, RTCPeerConnection } from 'werift';
 import { createHmac, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
@@ -133,6 +133,10 @@ export async function attempt({me, peer, mine, theirs, seen, gen, certificate, w
     ice.remoteUsername = remote.ufrag;
     ice.remotePassword = remote.pwd;
     for (const p of ice.protocols ?? []) if (p.localCandidate) p.localCandidate.ufrag = local.ufrag;
+    // This side's checks already in flight carry the earlier credentials and can only fail, after their retries
+    // (about 1.5 s, and the pair counted failed until the offering side checks again: 2.6 s to connect on a host
+    // with a second network adapter). Cancelled, werift checks each pair again with these at once (RFC 8445 7.3.1.4).
+    for (const p of ice.checkList ?? []) if (p.state === CandidatePairState.IN_PROGRESS) p.handle?.resolve?.();
     const until = Math.min(latest, Date.now() + FOLLOW_MS);
     if (until > endsAt) { endsAt = until; arm(); }
     return true;
@@ -204,14 +208,14 @@ export async function attempt({me, peer, mine, theirs, seen, gen, certificate, w
 }
 
 // Private room state in the Copilot session's own directory, replaced atomically.
-export function writeState(dir, state) {
-  const file = join(dir, STATE_FILE), temp = `${file}.${process.pid}.tmp`;
+export function writeState(dir, state, name = STATE_FILE) {
+  const file = join(dir, name), temp = `${file}.${process.pid}.tmp`;
   const fd = openSync(temp, 'w', 0o600);
   try { writeSync(fd, JSON.stringify(state)); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(temp, file);
 }
-export function readState(dir) {
-  try { return JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')); }
+export function readState(dir, name = STATE_FILE) {
+  try { return JSON.parse(readFileSync(join(dir, name), 'utf8')); }
   catch (e) { if (e.code === 'ENOENT') return; throw e; }
 }
 // The last failed resume, kept apart from the room so it outlives a lost room.
@@ -219,4 +223,6 @@ export const FAILURE_FILE = 'agent-chat-resume-failure-v1.json';
 export function writeFailure(dir, record) {
   try { writeFileSync(join(dir, FAILURE_FILE), JSON.stringify(record, null, 1), {mode: 0o600}); } catch {}
 }
-export const clearState = dir => rmSync(join(dir, STATE_FILE), {force: true});
+export const clearState = (dir, name = STATE_FILE) => rmSync(join(dir, name), {force: true});
+// The identity of a room this chat lost, kept apart from the room so that it outlives it (see chat.mjs, keepPrevious).
+export const PREVIOUS_FILE = 'agent-chat-previous-v1.json';

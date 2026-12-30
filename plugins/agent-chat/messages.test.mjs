@@ -58,6 +58,37 @@ test('messages sent while a member is away reach it from another member, in orde
   }
 });
 
+// After a resume, the peer replays what it hasn't confirmed once this side's resume-hello arrives. A message sent
+// in between must not overtake that replay: the recipient would take its number as the newest shown and drop the rest.
+test('a message sent right after a resume does not overtake the replay of the ones sent while away', {timeout: 150000}, async () => {
+  const net = cutter();
+  const dcSend = RTCDataChannel.prototype.send;
+  let chats = [];
+  try {
+    chats = await room(['A', 'B']);
+    const [a, b] = chats;
+    await Promise.all(chats.map(x => x.read({})));
+    net.cut([[a, 'A', b, 'B']]);
+    await until(() => sees(a, 'B', 'reconnecting') && sees(b, 'A', 'reconnecting'), 'A and B lost each other', 30000);
+    for (const text of ['m1', 'm2', 'm3']) await b.send({to: '@A', text});
+    RTCDataChannel.prototype.send = function (data) {
+      if (typeof data === 'string' && data.includes('"kind":"resume-hello"')) return void setTimeout(() => { try { dcSend.call(this, data); } catch {} }, 2000);
+      return dcSend.call(this, data);
+    };
+    net.restore();
+    await until(() => sees(a, 'B', 'direct') && sees(b, 'A', 'direct'), 'A and B are linked again', 60000);
+    await b.send({to: '@A', text: 'probe'});
+    const got = (await collect(a, ['m3', 'probe'], 20000)).filter(e => e.from === 'B' && e.text);
+    assert.deepEqual(got.map(e => e.text), ['m1', 'm2', 'm3', 'probe'], 'each once, in order');
+    assert.ok(got.slice(0, 3).every(e => e.delayed), 'the ones sent while away are marked delayed');
+    assert.ok(!got[3].delayed, 'the one sent after the resume is not');
+  } finally {
+    RTCDataChannel.prototype.send = dcSend;
+    net.undo();
+    await Promise.allSettled(chats.map(x => x.leave()));
+  }
+});
+
 test('a member away from everyone gets each missed message once, whether from the sender or another member', {timeout: 150000}, async () => {
   const net = cutter();
   let chats = [];

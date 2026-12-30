@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { fork, spawnSync } from 'node:child_process';
+import dgram from 'node:dgram';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,8 +13,10 @@ process.env.AGENT_CHAT_LAN_ONLY = '1';
 process.env.AGENT_CHAT_UPNP = '0';
 process.env.AGENT_CHAT_UDP_PORTS = '43600-43663';
 // 30 s to resume; rebuild after the production delay once werift reports a link disconnected.
-process.env.AGENT_CHAT_TEST_RESUME_MS = '30000,4000';
+// A participant process may be given a different window (see participant).
+process.env.AGENT_CHAT_TEST_RESUME_MS = process.env.AGENT_CHAT_CHILD_RESUME_MS ?? '30000,4000';
 const { createChat } = await import('./chat.mjs');
+const { RTCDataChannel } = await import('werift');
 const { STATE_FILE } = await import('./resume.mjs');
 
 // Child mode: one participant in its own process, driven over IPC, so it can be killed like Copilot does.
@@ -30,8 +33,9 @@ if (process.argv[2] === 'participant') {
   process.send({ready: true});
 } else {
   const until = async (ok, what, ms = 60000) => { for (const end = Date.now() + ms; !(await ok()); await sleep(200)) assert.ok(Date.now() < end, what); };
-  function participant(mode) {
-    const child = fork(fileURLToPath(import.meta.url), ['participant', ...(mode ? [mode] : [])], {stdio: 'inherit'});
+  function participant(mode, resumeMs) {
+    const child = fork(fileURLToPath(import.meta.url), ['participant', ...(mode ? [mode] : [])],
+      {stdio: 'inherit', env: {...process.env, ...(resumeMs && {AGENT_CHAT_CHILD_RESUME_MS: resumeMs})}});
     const waiting = new Map();
     let n = 0;
     const ready = new Promise(resolve => child.on('message', m => {
@@ -77,10 +81,16 @@ if (process.argv[2] === 'participant') {
       await admit(args => c.join(args), 'C');
       await until(() => c.status().member && c.status().peers.filter(p => p.member && p.direct).length === 2, 'C joined');
       // Both of B's links have agreed resume identities.
-      await until(() => {
-        try { return JSON.parse(readFileSync(join(dirs[1], STATE_FILE), 'utf8')).links.filter(l => l.theirs && l.mine).length === 2; }
-        catch { return false; }
-      }, 'B saved its resume identities');
+      let saved;
+      await until(async () => {
+        try { saved = JSON.parse(readFileSync(join(dirs[1], STATE_FILE), 'utf8')).links; } catch { return false; }
+        return saved.filter(l => l.theirs && l.mine).length === 2;
+      }, 'B saved its resume identities', 60000).catch(async e => {
+        // Which link lacks which identity, and how B sees its links, if this ever times out again.
+        const peers = (await b.call('status')).peers.map(p => ({name: p.name, member: p.member, direct: p.direct, reconnecting: p.reconnecting}));
+        e.message += ` ${JSON.stringify({saved: saved?.map(l => ({name: l.name, mine: !!l.mine, theirs: !!l.theirs})), peers})}`;
+        throw e;
+      });
       await drain(() => a.read({}));
       await drain(() => c.read({}));
 
@@ -339,6 +349,56 @@ if (process.argv[2] === 'participant') {
       await a.leave();
       rmSync(dir, {recursive: true, force: true});
       rmSync(aDir, {recursive: true, force: true});
+    }
+  });
+
+  // Two members give up on each other 15 s apart (C, in its own process, keeps trying longer). B takes C back at once,
+  // since A reports C reachable, and calls it through A while C is still resuming, so C starts a catch-up link for
+  // that attempt. The answers are held back here until both have given up, so that link is still being set up when C
+  // gives up too. It used to stay, counting as a link to B, so A's report that B is reachable was ignored and the two
+  // never linked again.
+  test('a catch-up link still being set up when a member is given up does not keep the two apart', {timeout: 180000}, async () => {
+    const a = createChat(() => {}, async () => true), b = createChat(() => {}, async () => true);
+    const c = participant(undefined, '45000,4000');
+    const send = dgram.Socket.prototype.send, dcSend = RTCDataChannel.prototype.send;
+    const cut = new Set(), held = [];
+    let hold = true;
+    // Only this process's sends are dropped, B's to C: that is enough to fail the link and its resumes both ways.
+    dgram.Socket.prototype.send = function (...args) {
+      let from;
+      try { from = this.address().port; } catch {}
+      const to = typeof args[1] === 'number' && typeof args[2] === 'number' && args.length >= 5 ? args[3] : args[1];
+      if (!cut.has(`${from}>${to}`)) return send.apply(this, args);
+      args.findLast(arg => typeof arg === 'function')?.(null);
+    };
+    // B's own answers and the ones A passes on from C.
+    RTCDataChannel.prototype.send = function (data) {
+      if (hold && typeof data === 'string' && data.includes('"kind":"mesh"') && data.includes('"type":"answer"')) return void held.push([this, data]);
+      return dcSend.call(this, data);
+    };
+    const linked = (s, n) => s.peers.some(p => p.name === n && p.member && p.direct && !p.reconnecting);
+    const udp = (s, n) => s.peers.find(p => p.name === n).rawUdp.map(r => Number(r.socket.split(':').pop()));
+    try {
+      await c.ready;
+      await a.create({name: 'A'});
+      for (const [join, name] of [[args => b.join(args), 'B'], [args => c.call('join', args), 'C']]) {
+        const {offer} = await a.invite({});
+        const {answer} = await join({name, offer});
+        await a.accept({answer});
+      }
+      await until(async () => linked(b.status(), 'C') && linked(await c.call('status'), 'B'), 'B and C are linked');
+      for (const port of udp(b.status(), 'C')) for (const to of udp(await c.call('status'), 'B')) cut.add(`${port}>${to}`);
+      await heard(b, e => e.status === 'Direct connection lost; could not reconnect' && e.name === 'C', 'B gives up on C', 90000);
+      await until(async () => (await c.call('read')).events.some(e => e.status === 'Direct connection lost; could not reconnect' && e.name === 'B'), 'C gives up on B', 60000);
+      assert.ok(held.length > 0, 'a catch-up call was answered while C was still resuming');
+      hold = false;
+      for (const [channel, data] of held.splice(0)) try { dcSend.call(channel, data); } catch {}
+      await until(async () => linked(b.status(), 'C') && linked(await c.call('status'), 'B'), 'B and C link again through A', 60000);
+    } finally {
+      dgram.Socket.prototype.send = send;
+      RTCDataChannel.prototype.send = dcSend;
+      c.child.kill('SIGKILL');
+      await Promise.allSettled([a.leave(), b.leave()]);
     }
   });
 }

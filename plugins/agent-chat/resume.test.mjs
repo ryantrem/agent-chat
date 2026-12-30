@@ -600,7 +600,8 @@ test('status keeps connection details in their own section, after every pending 
   });
   const details = [...sections[3].matchAll(/^\*\*(.+?):\*\*/gm)].map(m => m[1]);
   assert.deepEqual(details, ['UPnP', 'UDP ports', 'Keep-alive', 'Connection lifetime']);
-  assert.doesNotMatch(sections.slice(0, 3).join(''), /UPnP|UDP ports|Keep-alive|Connection lifetime/);
+  // The invitation codes are random and can contain these words, as in p3s.…2UPnP4FD7…: they are checked above.
+  assert.doesNotMatch(sections.slice(0, 3).join('').replace(/p3s\.\S+/g, ''), /UPnP|UDP ports|Keep-alive|Connection lifetime/);
 });
 
 // Review finding 1: with keep-alive on, a wake sent during the agent's turn got stuck behind the keep-alive

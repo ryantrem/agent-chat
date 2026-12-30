@@ -15,7 +15,7 @@ import { transfers } from './transfers.mjs';
 import { LOGIN_EXPECTED } from './permissionsyntax.mjs';
 import { sameLogin, validLogin, validStatement, noIdentity } from './identity.mjs';
 import { clockTime, configuredSchedule, duration, nextWindow, watchWake } from './reconnect.mjs';
-import { STATE_FILE, attempt, candidateLine, clearState, fingerprintOf, iceOf, identity, observed, validSeen, writeFailure, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
+import { PREVIOUS_FILE, STATE_FILE, attempt, candidateLine, clearState, fingerprintOf, iceOf, identity, observed, validSeen, writeFailure, loadCertificate, newCertificate, ownChecks, publicTicket, readState, saveCertificate, validTicket, writeState } from './resume.mjs';
 
 const root = dataRoot();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -45,7 +45,9 @@ const disconnectedDelay = testDisconnected || 4000;
 const OUTBOX = 200;
 // Message catch-up (see holdFor): what each member keeps for members that are away, in memory only. Per sender and
 // recipient at most HELD_ITEMS messages and HELD_BYTES; HELD_TOTAL for everything; each for the reconnect window.
-const HELD_ITEMS = OUTBOX, HELD_BYTES = 1024 * 1024, HELD_TOTAL = 8 * 1024 * 1024;
+// Test only: AGENT_CHAT_TEST_HELD="items,bytes,total".
+const [testItems, testBytes, testTotal] = process.env.AGENT_CHAT_TEST_HELD?.split(',').map(Number) ?? [];
+const HELD_ITEMS = testItems || OUTBOX, HELD_BYTES = testBytes || 1024 * 1024, HELD_TOTAL = testTotal || 8 * 1024 * 1024;
 // Sealed boxes: an X25519 key per member and room, announced signed with its room certificate. A copy of a message for
 // one recipient is encrypted to that recipient's key (ephemeral X25519, HKDF-SHA256, AES-256-GCM), so the members
 // keeping it can't read it, and signed inside by the sender's room certificate, so they can't forge or alter it.
@@ -53,6 +55,9 @@ const HOLD_INFO = Buffer.from('agent-chat hold v1');
 const boxBody = (room, peer, pub) => JSON.stringify(['box', 1, room, peer, pub]);
 const noteBody = (room, from, to, seq, at, text, everyone) => JSON.stringify(['note', 1, room, from, to, seq, at, text, everyone ? 1 : 0]);
 const sealAad = (room, from, to, seq) => Buffer.from(JSON.stringify(['hold', 1, room, from, to, seq]));
+// A member that rejoins after its chat lost the room: its earlier peer ID, signed with its earlier room certificate,
+// together with its new peer ID and certificate fingerprint (see sayWas).
+const wasBody = (room, old, peer, fp) => JSON.stringify(['was', 1, room, old, peer, fp]);
 const b64 = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && /^[A-Za-z0-9+/]+=*$/.test(v);
 const spki = key => key.export({type: 'spki', format: 'der'}).toString('base64');
 const sealedOk = x => !!x && typeof x === 'object' && b64(x.e, 100) && b64(x.n, 16) && b64(x.c, 24000);
@@ -327,6 +332,11 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   let boxKey, heldBytes = 0, notes = [], noteTimer;
   // When this chat gave up on each member: what that member sent before is never shown later (see settleNotes).
   const forgot = new Map();
+  // Members this chat gave up on: the certificate fingerprint pinned for each and how far it got, so that one which
+  // rejoins can prove it is the same member and get what was kept for it (see wasFrame); and, after this chat lost
+  // its room, that room's identity, kept for the same window so this chat can do the same (see keepPrevious).
+  const lapsed = new Map();
+  let previous;
   const holding = new Map(), versionsNoticed = new Set();
   // How many times this chat renamed itself in this room; a peer takes a signed rename only if it is newer.
   let nameSeq = 0;
@@ -390,7 +400,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   // What this agent tells a peer: how it handles that peer's messages, and its proof (null withdraws it).
   function hello(l) {
     const rule = ruleFor(l);
-    return {kind: 'stream-v1', tx: randomUUID(), reclaim: true, relay: 1, catchup: 1, rename: 1, hold: 1, permission: rule.messages, files: rule.files, version: myVersion,
+    return {kind: 'stream-v1', tx: randomUUID(), reclaim: true, relay: 1, catchup: 1, rename: 1, hold: 1, rejoin: 1, permission: rule.messages, files: rule.files, version: myVersion,
       ...(boxKey && certificate && {box: boxStatement()}),
       identity: (ident.enabled && statement) || null, ...(isMine(ownerOf(l)) && {about}), ...(nameSeq && certificate && {named: namedStatement()})};
   }
@@ -534,6 +544,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     notes = [];
     clearTimeout(noteTimer);
     forgot.clear();
+    lapsed.clear();
     versionsNoticed.clear();
     mine = {};
     people = new Map();
@@ -590,6 +601,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         owners: [...owners.values()].map(({key, claims, statement, claimed, reason, owner, lookup}) => ({key, claims, statement, claimed, reason, owner, lookup})),
         links: [...live().filter(l => l.mine && l.theirs), ...away.values()].map(linkState), inbox, dropped, claimed: myClaim, nameSeq,
         ...(boxKey && {box: {key: boxKey.saved, pub: boxKey.pub}}), versions: [...versionsNoticed].slice(-64), forgot: [...forgot].slice(-64),
+        lapsed: [...lapsed].slice(-64).map(([peer, t]) => ({peer, ...t})),
         departed: [...departedIds].filter(([, t]) => !t.pending).slice(-64).map(([peer, t]) => ({peer, ...t}))});
     } catch (e) { console.error('Agent Chat could not save room state:', e.message); }
   }
@@ -727,7 +739,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   function giveUp(rec, {tries = 0, last, started = rec.lostAt} = {}) {
     if (away.get(rec.peer) !== rec) return;
     away.delete(rec.peer);
-    dropHeld(rec.peer);
+    unmesh(rec);
+    retire(rec);
     forgot.delete(rec.peer);
     forgot.set(rec.peer, Date.now());
     while (forgot.size > 64) forgot.delete(forgot.keys().next().value);
@@ -749,6 +762,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     if (alone) {
       const restarted = !!restoring, names = restoring ?? [...unreachable];
       const lostName = name;
+      keepPrevious();
       reset();
       event({status: 'Room lost', announcement: `💬 Agent Chat ${restarted ? 'restarted and ' : ''}could not reconnect to ${names.join(', ')}, so this chat left the room. Ask one of them for a fresh invitation, then run \`/agent-chat join ${lostName} <invitation-code>\`.`});
     }
@@ -827,8 +841,15 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     kick(rec, false);
     if (!d.reply) call(rec, true);
   }
+  // A catch-up link still being set up for a member no longer kept as away: it could not be taken up, and while it
+  // stays it counts as a link to that member, so a later report that the member is reachable is ignored.
+  function unmesh(rec) {
+    for (const l of [...links]) if (l.meshRec === rec && !l.open) close(l);
+  }
   function departed(rec) {
     away.delete(rec.peer);
+    unmesh(rec);
+    lapsed.delete(rec.peer);
     dropHeld(rec.peer);
     rec.abort.abort();
     if (!departedIds.has(rec.peer)) departedIds.set(rec.peer, {local: true, ...gone(rec)});
@@ -887,12 +908,17 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         continue;
       }
       if (isGone(e.peer, e.fp) || [...away.values()].filter(r => r.unlinked).length >= 8) continue;
+      // A member this chat gave up on is taken back only from a member linked with it now, not from one that is still
+      // trying to reach it too: that would start a new reconnect window here, and a second give-up later.
+      if (forgot.has(e.peer) && e.live !== true) continue;
       const now = Date.now(), since = Number.isSafeInteger(e.since) && e.since <= now && e.since > now - resumeWindow ? e.since : now;
       const returning = joining || unreachable.has(claimed);
       const rec = {peer: e.peer, name: claimed, fp: e.fp, unlinked: true, newcomer: !returning, lost: returning,
         lostAt: joining ? since : now, denseFrom: now, holds: new Map(), outbox: [], sent: 0, got: 0, abort: new AbortController()};
       rec.deadline = rec.lostAt + resumeWindow;
       if (forgot.has(e.peer)) rec.epoch = forgot.get(e.peer);
+      // Linked again under the same peer ID, with a new numbering: what was kept for a rejoin no longer applies.
+      lapsed.delete(e.peer);
       if (e.box) takeBox(rec, e.box, e.fp);
       away.set(rec.peer, rec);
       void resumeLoop(rec);
@@ -1103,7 +1129,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     delete l.meshRec;
     Object.assign(l, {member: true, name: rec.name, claimed: rec.claimed, permission: rec.permission, fileMode: rec.fileMode, version: rec.version,
       streaming: rec.streaming, reclaim: rec.reclaim, relay: rec.relay, catchup: rec.catchup ?? l.catchup, renames: rec.renames, nameSeq: rec.nameSeq, greeted: !rec.newcomer,
-      sent: rec.sent ?? 0, got: rec.got ?? 0, epoch: rec.epoch, outbox: rec.outbox ?? [], box: rec.box ?? l.box, hold: rec.hold ?? l.hold,
+      sent: rec.sent ?? 0, got: rec.got ?? 0, epoch: rec.epoch, outbox: rec.outbox ?? [], box: rec.box ?? l.box, hold: rec.hold ?? l.hold, replaying: Date.now(),
       announce: rec.newcomer ? 'joined' : rec.lost ? 'reconnected' : undefined});
     newOwner(l);
     unreachable.delete(rec.name);
@@ -1135,14 +1161,16 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       return true;
     } catch { return false; }
   }
+  function sealNote(rec, seq, at, text, everyone) {
+    const sig = sign('sha256', Buffer.from(noteBody(room, me, rec.peer, seq, at, text, everyone)), certificate.privateKey).toString('base64');
+    return seal(rec.box.pub, sealAad(room, me, rec.peer, seq), Buffer.from(JSON.stringify({at, text, everyone: !!everyone, cert: certificate.certPem, sig})));
+  }
   function holdFor(rec, seq, at, text, everyone) {
     const keepers = live().filter(l => l.hold && l.peer !== rec.peer);
     if (!rec.box || !certificate || !boxKey || !keepers.length) return;
     let sealed;
-    try {
-      const sig = sign('sha256', Buffer.from(noteBody(room, me, rec.peer, seq, at, text, everyone)), certificate.privateKey).toString('base64');
-      sealed = seal(rec.box.pub, sealAad(room, me, rec.peer, seq), Buffer.from(JSON.stringify({at, text, everyone: !!everyone, cert: certificate.certPem, sig})));
-    } catch (e) { return void console.error('Agent Chat could not seal a message for catch-up:', e.message); }
+    try { sealed = sealNote(rec, seq, at, text, everyone); }
+    catch (e) { return void console.error('Agent Chat could not seal a message for catch-up:', e.message); }
     for (const l of keepers) try { send(l, {kind: 'hold', to: rec.peer, seq, sealed}); } catch {}
   }
   // A sealed copy from its sender (never passed on by another member), for a member this chat knows.
@@ -1156,12 +1184,34 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       if (target.hold) try { send(target, {kind: 'held', items: [{from: item.from, seq: item.seq, sealed: item.sealed}]}); } catch {}
       return;
     }
-    const k = `${m.to} ${l.peer}`, list = holding.get(k) ?? [];
+    stash(`${m.to} ${l.peer}`, item);
+  }
+  function stash(k, item) {
+    const list = holding.get(k) ?? [];
     if (list.some(x => x.seq === item.seq)) return;
     list.push(item);
     holding.set(k, list);
     heldBytes += item.size;
     trimHeld(k);
+  }
+  // A member given up on may come back with a fresh invitation and prove it is the same member (see wasFrame). What
+  // was kept for it stays for the rest of the window, under its earlier peer ID, and so does what this chat sent it
+  // without hearing that it arrived, sealed to it the same way.
+  function retire(rec) {
+    const fp = pinOf(rec);
+    lapsed.delete(rec.peer);
+    if (fpOk(fp)) lapsed.set(rec.peer, {fp, got: rec.got ?? 0, ...(rec.name && {name: rec.name}), ...(rec.epoch && {epoch: rec.epoch})});
+    while (lapsed.size > 64) lapsed.delete(lapsed.keys().next().value);
+    for (const [key, list] of [...holding]) if (key.startsWith(`${rec.peer} `)) { holding.delete(key); holding.set(`~${key}`, list); }
+    if (!fpOk(fp)) return dropHeld(rec.peer);
+    if (!rec.box || !certificate) return;
+    for (const f of rec.outbox ?? []) {
+      if (f.kind !== 'text' || !Number.isSafeInteger(f.seq) || !Number.isSafeInteger(f.at) || Date.now() - f.at >= resumeWindow) continue;
+      try {
+        const sealed = sealNote(rec, f.seq, f.at, f.text, f.everyone === true);
+        stash(`~${rec.peer} ${me}`, {from: me, seq: f.seq, sealed, kept: Date.now(), size: sealed.c.length + 200});
+      } catch (e) { console.error('Agent Chat could not seal a message for catch-up:', e.message); }
+    }
   }
   function trimHeld(k) {
     const cut = (key, list, n) => {
@@ -1178,25 +1228,142 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       cut(key, biggest, 1);
     }
   }
-  function dropHeld(peer) {
-    for (const [key, list] of [...holding]) if (key.startsWith(`${peer} `)) { for (const x of list) heldBytes -= x.size; holding.delete(key); }
+  function dropHeld(peer, retired = true) {
+    for (const [key, list] of [...holding])
+      if (key.startsWith(`${peer} `) || (retired && key.startsWith(`~${peer} `))) { for (const x of list) heldBytes -= x.size; holding.delete(key); }
   }
   // Everything kept for a member, once it is linked again and says it supports catch-up.
-  function handOver(l) {
+  // `old`: the earlier peer ID of a member that rejoined, for what was kept for that ID.
+  function handOver(l, old) {
     if (!l.hold || !l.open) return;
     trimHeld();
-    const items = [...holding].filter(([key]) => key.startsWith(`${l.peer} `)).flatMap(([, list]) => list);
+    const prefix = old ? `~${old} ` : `${l.peer} `;
+    const items = [...holding].filter(([key]) => key.startsWith(prefix)).flatMap(([, list]) => list);
     let batch = [], size = 0;
     const flush = () => { if (batch.length) send(l, {kind: 'held', items: batch}); batch = []; size = 0; };
     try {
       for (const x of items) {
         if (batch.length === 32 || size + x.size > 96 * 1024) flush();
-        batch.push({from: x.from, seq: x.seq, sealed: x.sealed});
+        batch.push({from: x.from, seq: x.seq, sealed: x.sealed, ...(old && {to: old})});
         size += x.size;
       }
       flush();
     } catch { return; }
-    dropHeld(l.peer);
+    if (old) dropHeld(old);
+    // A member linked again under the same peer ID never rejoined, so nothing is kept for a rejoin.
+    else dropHeld(l.peer);
+  }
+  // A member that rejoined with a fresh invitation after its chat lost the room says which member it was: its earlier
+  // peer ID, signed by the earlier room certificate, which must be the one this chat pinned for that member, over its
+  // new peer ID and the certificate of the link it arrives on. It then gets what was kept for its earlier ID, still
+  // sealed to its earlier box key. It is not a membership: the member was admitted as anyone else is.
+  function wasFrame(l, m) {
+    try { claimed(l, m); }
+    // Tells the member that everything kept for it here was handed over (see endCatch).
+    finally { if (l.open) try { send(l, {kind: 'held', items: [], done: true}); } catch {} }
+  }
+  function claimed(l, m) {
+    check(l.member && id(m.peer) && typeof m.cert === 'string' && m.cert.length <= 4000 && b64(m.sig, 200), 'Invalid was');
+    const old = m.peer, rec = away.get(old), t = departedIds.get(old);
+    if (old === me || old === l.peer || l.was || find(old) || (t && !t.pending) || lapsed.get(old)?.by) return;
+    const fp = rec ? pinOf(rec) : lapsed.get(old)?.fp;
+    if (!fpOk(fp)) return;
+    try {
+      const cert = new X509Certificate(m.cert);
+      if (cert.fingerprint256 !== fp || !verify('sha256', Buffer.from(wasBody(room, old, l.peer, liveFingerprint(l.pc))), cert.publicKey, Buffer.from(m.sig, 'base64'))) return;
+    } catch { return; }
+    l.was = old;
+    // Still being resumed here: it is back under its new name, so this chat stops trying.
+    if (rec) {
+      rec.abort.abort();
+      away.delete(old);
+      retire(rec);
+      syncWatch();
+      resolveNames();
+      event({peer: l.peer, name: l.name, status: 'Rejoined', quiet: true, announcement: `💬 ${rec.name} is back as ${l.name}.`});
+    }
+    if (lapsed.has(old)) lapsed.get(old).by = l.peer;
+    handOver(l, old);
+    persist();
+  }
+  // This chat lost its room: keep its identity there, and how far each member got, for the reconnect window, so that
+  // if it rejoins the same room with a fresh invitation it can prove it was that member and catch up (see sayWas).
+  // Only an explicit leave discards it.
+  function keepPrevious() {
+    if (!certificate || !boxKey || !room) return;
+    const senders = new Map();
+    // A departure is always later than a give-up this chat still remembers for the same member.
+    for (const [peer, t] of lapsed) senders.set(peer, {fp: t.fp, got: t.got, ...(t.name && {name: t.name}), ...(t.epoch && {epoch: t.epoch})});
+    for (const [peer, t] of departedIds) if (!t.pending && fpOk(t.fp)) senders.set(peer, {fp: t.fp, got: t.got ?? 0, ...(t.name && {name: t.name}), ...(t.epoch && {epoch: t.epoch})});
+    previous = {room, peer: me, at: Date.now(), certificate, certSaved: certificateSaved, box: boxKey, senders};
+    savePrevious();
+  }
+  const prior = () => previous && previous.room === room && Date.now() - previous.at < resumeWindow ? previous : undefined;
+  function savePrevious() {
+    if (!stateDir || !previous) return;
+    try {
+      writeState(stateDir, {v: 1, room: previous.room, peer: previous.peer, at: previous.at, certificate: previous.certSaved,
+        box: {key: previous.box.saved, pub: previous.box.pub}, senders: [...previous.senders].slice(-128).map(([peer, t]) => ({peer, ...t}))}, PREVIOUS_FILE);
+    } catch (e) { console.error('Agent Chat could not save the earlier room\'s identity:', e.message); }
+  }
+  function forgetPrevious() {
+    previous = undefined;
+    if (stateDir) try { clearState(stateDir, PREVIOUS_FILE); } catch {}
+  }
+  function loadPrevious() {
+    let p;
+    try { p = readState(stateDir, PREVIOUS_FILE); } catch {}
+    if (!p) return;
+    try {
+      check(p.v === 1 && id(p.room) && id(p.peer) && Number.isSafeInteger(p.at) && p.at <= Date.now() && Date.now() - p.at < resumeWindow &&
+        Array.isArray(p.senders) && p.senders.length <= 128 && p.box && typeof p.box.key === 'string' && typeof p.box.pub === 'string');
+      const certificate = loadCertificate(p.certificate), privateKey = createPrivateKey(p.box.key);
+      check(privateKey.asymmetricKeyType === 'x25519' && spki(createPublicKey(privateKey)) === p.box.pub);
+      const senders = new Map();
+      for (const t of p.senders) { const x = floor(t); if (x && id(t.peer)) senders.set(t.peer, x); }
+      previous = {room: p.room, peer: p.peer, at: p.at, certificate, certSaved: p.certificate, box: {privateKey, pub: p.box.pub, saved: p.box.key}, senders};
+    } catch { forgetPrevious(); }
+  }
+  // A saved record of how far a member got: its pinned fingerprint, the last message shown and any give-up epoch.
+  function floor(t) {
+    if (!t || !fpOk(t.fp) || !Number.isSafeInteger(t.got) || t.got < 0) return;
+    return {fp: t.fp, got: t.got, ...(typeof t.name === 'string' && t.name.length <= 512 && {name: t.name}), ...(Number.isSafeInteger(t.epoch) && {epoch: t.epoch})};
+  }
+  // Tells a member that supports it which member this chat was before it lost the room (see wasFrame).
+  function sayWas(l) {
+    const p = prior();
+    if (!p || p.peer === me || l.saidWas || !l.member || !l.open || !l.rejoin || !certificate) return;
+    l.saidWas = true;
+    // Messages this member sends from now on are newer than what it kept for the earlier peer ID: they wait for it.
+    l.catching = true;
+    l.catchTimer = setTimeout(() => endCatch(l), 10000);
+    l.catchTimer.unref?.();
+    try {
+      const fp = new X509Certificate(certificate.certPem).fingerprint256;
+      send(l, {kind: 'was', peer: p.peer, cert: p.certificate.certPem,
+        sig: sign('sha256', Buffer.from(wasBody(room, p.peer, me, fp)), p.certificate.privateKey).toString('base64')});
+    } catch (e) { console.error('Agent Chat could not say which member it was:', e.message); }
+  }
+  function endCatch(l) {
+    if (!l.catching) return;
+    l.catching = false;
+    clearTimeout(l.catchTimer);
+    // This member's own copies are all here: a gap in them is not filled by waiting.
+    settleNotes({sender: `~${l.peer}`, before: Infinity});
+    for (const raw of l.waiting?.splice(0) ?? []) {
+      if (!links.has(l)) return;
+      try { receive(l, raw); } catch { return close(l, 'Rejected peer traffic'); }
+    }
+  }
+  // Who sent a message kept for this chat's earlier peer ID: how far that ID got with the sender, and its pinned
+  // fingerprint from then, or the one pinned now for a member that joined after this chat lost the room.
+  function oldSender(from) {
+    const p = prior();
+    if (!p) return;
+    const now = senderOf(from), was = p.senders.get(from), fp = was?.fp ?? now?.fp;
+    if (!fpOk(fp)) return;
+    if (!was) p.senders.set(from, {fp, got: 0});
+    return {x: p.senders.get(from), fp, name: now?.name ?? was?.name ?? 'a participant who has left', who: now?.x.who};
   }
   // Who sent a held message: a member, or one that has left since, with the certificate fingerprint pinned for it.
   function senderOf(peer) {
@@ -1211,18 +1378,20 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   function gone(x) {
     let fp;
     try { fp = pinOf(x) ?? (x?.pc && liveFingerprint(x.pc)); } catch {}
-    return {...(fpOk(fp) && {fp}), ...(x?.name && {name: x.name}), ...(x?.got && {got: x.got})};
+    return {...(fpOk(fp) && {fp}), ...(x?.name && {name: x.name}), ...(x?.got && {got: x.got}), ...(x?.epoch && {epoch: x.epoch})};
   }
   function caughtUp(l, m) {
     check(l.member && Array.isArray(m.items) && m.items.length <= 64, 'Invalid held');
     if (!boxKey) return;
     for (const it of m.items) {
       if (!it || !id(it.from) || it.from === me || !Number.isSafeInteger(it.seq) || it.seq <= 0 || !sealedOk(it.sealed)) continue;
+      const p = it.to === undefined ? undefined : prior();
+      if (it.to !== undefined && (!p || it.to !== p.peer || it.from === p.peer)) continue;
       let note;
-      try { note = JSON.parse(unseal(boxKey, it.sealed, sealAad(room, it.from, me, it.seq))); } catch { continue; }
+      try { note = JSON.parse(unseal(p ? p.box : boxKey, it.sealed, sealAad(room, it.from, p ? p.peer : me, it.seq))); } catch { continue; }
       if (!note || !Number.isSafeInteger(note.at) || typeof note.text !== 'string' || note.text.length > 4000 || typeof note.everyone !== 'boolean' ||
         typeof note.cert !== 'string' || note.cert.length > 4000 || !b64(note.sig, 200)) continue;
-      if (!notes.some(n => n.from === it.from && n.seq === it.seq)) notes.push({from: it.from, seq: it.seq, note, got: Date.now()});
+      if (!notes.some(n => n.from === it.from && n.seq === it.seq && !n.old === !p)) notes.push({from: it.from, seq: it.seq, note, got: Date.now(), ...(p && {old: true})});
     }
     settleNotes();
   }
@@ -1234,36 +1403,42 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     clearTimeout(noteTimer);
     if (!notes.length) return;
     const now = Date.now(), wait = [], ready = new Map();
+    let earlier = false;
     for (const n of notes) {
-      const s = senderOf(n.from);
+      // A message to this chat's earlier peer ID counts against how far that ID got (see oldSender).
+      if (n.old && !prior()) continue;
+      const s = n.old ? oldSender(n.from) : senderOf(n.from);
       if (!s) { if (now - n.got < resumeWindow) wait.push(n); continue; }
       if (!n.ok) {
         const {at, text, everyone, cert, sig} = n.note;
         try {
           const c = new X509Certificate(cert);
-          if (c.fingerprint256 !== s.fp || !verify('sha256', Buffer.from(noteBody(room, n.from, me, n.seq, at, text, everyone)), c.publicKey, Buffer.from(sig, 'base64'))) continue;
+          if (c.fingerprint256 !== s.fp || !verify('sha256', Buffer.from(noteBody(room, n.from, n.old ? previous.peer : me, n.seq, at, text, everyone)), c.publicKey, Buffer.from(sig, 'base64'))) continue;
         } catch { continue; }
         // Too old to be from this time away, or from before this chat gave up on the sender (a different numbering).
         if (now - at > resumeWindow || (s.x.epoch && at <= s.x.epoch)) continue;
         n.ok = true;
       }
-      if (!ready.has(n.from)) ready.set(n.from, {s, list: []});
-      ready.get(n.from).list.push(n);
+      const k = `${n.old ? '~' : ''}${n.from}`;
+      if (!ready.has(k)) ready.set(k, {from: n.from, s, list: []});
+      ready.get(k).list.push(n);
     }
-    for (const [from, {s, list}] of ready) {
+    for (const [k, {from, s, list}] of ready) {
       let blocked = false;
       for (const n of list.sort((p, q) => p.seq - q.seq)) {
         if (n.seq <= (s.x.got ?? 0)) continue;
         const gap = n.seq > (s.x.got ?? 0) + 1;
-        if (blocked || (gap && !(from === sender && n.seq < before) && now - n.got < schedule.dense)) { blocked = true; wait.push(n); continue; }
+        if (blocked || (gap && !(k === sender && n.seq < before) && now - n.got < schedule.dense)) { blocked = true; wait.push(n); continue; }
         s.x.got = n.seq;
-        event({from: s.name, fromId: from, owner: s.x.who, text: n.note.text, ...(n.note.everyone && {toEveryone: true}), delayed: true,
+        if (n.old) earlier = true;
+        event({from: s.name, fromId: from, owner: s.who ?? s.x.who, text: n.note.text, ...(n.note.everyone && {toEveryone: true}), delayed: true,
           sentAt: new Date(n.note.at).toISOString(), ...(gap && {missedEarlier: true})});
       }
     }
     notes = wait.slice(-256);
     const due = notes.filter(n => n.ok).map(n => n.got + schedule.dense);
     if (due.length) (noteTimer = setTimeout(() => settleNotes(), Math.max(0, Math.min(...due) - now) + 50)).unref?.();
+    if (earlier) savePrevious();
     persist();
   }
   // Told once per member and version, only to a newer build.
@@ -1289,7 +1464,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     unreachable.clear();
     const l = {pc, dc, peer: rec.peer, name: rec.name, member: true, open: true, started: performance.now(),
       permission: rec.permission, fileMode: rec.fileMode, version: rec.version, streaming: rec.streaming, reclaim: rec.reclaim, relay: rec.relay, catchup: rec.catchup, renames: rec.renames, nameSeq: rec.nameSeq, greeted: true, claimed: rec.claimed, who: rec.who, about: rec.about,
-      mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, epoch: rec.epoch, outbox: rec.outbox, holds: rec.holds, box: rec.box, hold: rec.hold};
+      mine: rec.mine, theirs: rec.theirs, seen: rec.seen, gen: rec.gen, sent: rec.sent, got: rec.got, epoch: rec.epoch, outbox: rec.outbox, holds: rec.holds, box: rec.box, hold: rec.hold,
+      replaying: Date.now()};
     links.add(l);
     if (!owners.has(l.who)) newOwner(l);
     watchState(l);
@@ -1360,6 +1536,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     l.open = false;
     l.settled?.();
     if (reason === 'Member left' && l.member && !departedIds.has(l.peer)) departedIds.set(l.peer, {local: true, ...gone(l)});
+    if (reason === 'Member left') { lapsed.delete(l.peer); dropHeld(l.peer); }
     if (l.meshRec) reason = undefined;
     if (reason === 'Member left' && l.member)
       event({peer: l.peer, name: l.name, status: reason, announcement: `💬 ${l.name} left the chat`});
@@ -1397,20 +1574,23 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       });
       for (const l of links) close(l);
       reset();
+      forgetPrevious();
       inbox.length = dropped = 0;
       await Promise.all(closing);
       return {left: true};
     } finally { leaving = false; }
   }
   // Text is numbered per link and kept until the peer reports it received, so a message in flight when a link
-  // drops, or sent while the member is resuming, is delivered exactly once after the resume.
+  // drops, or sent while the member is resuming, is delivered exactly once after the resume. After a resume, new text
+  // waits until the peer's resume-hello has replayed the rest: the peer counts the highest number it has shown, so one
+  // that overtook the replay would have the older ones dropped as already shown, and also anything kept for it there.
   function sendText(l, frame) {
     l.sent = (l.sent ?? 0) + 1;
     l.outbox ??= [];
     l.outbox.push({...frame, seq: l.sent});
     if (l.outbox.length > OUTBOX) l.outbox.shift();
     persist();
-    if (l.open) send(l, {...frame, seq: l.sent});
+    if (l.open && !l.replaying) send(l, {...frame, seq: l.sent});
   }
   function offerTicket(l) {
     try {
@@ -1643,6 +1823,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       event({peer: a.guest, name: a.guestName, status: 'direct connection open', joined: a.guestName, ...(rejoined && {rejoined}), ...guestText(find(a.guest)),
         announcement: `💬 ${a.guestName} ${rejoined ? 'rejoined' : 'joined'} the chat.`});
     }
+    // Before any message that waited for the commit, so those wait for what was kept for this chat's earlier peer ID.
+    for (const l of live()) sayWas(l);
     for (const l of admitted) {
       for (const raw of l.early ?? []) receive(l, raw);
       delete l.early;
@@ -1839,7 +2021,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   }
   // Frames only a member sends: data, and what a member sends once admitted (its members, catch-up signaling, relayed
   // calls). The inviter's members for its guest come before the commit on purpose and are taken at once.
-  const MEMBER_KINDS = ['text', 'file', 'end', 'stream-offer', 'resume-seed', 'members', 'mesh', 'relay', 'resume-hello', 'hold', 'held'];
+  const MEMBER_KINDS = ['text', 'file', 'end', 'stream-offer', 'resume-seed', 'members', 'mesh', 'relay', 'resume-hello', 'hold', 'held', 'was'];
   function early(l, raw) {
     if (typeof raw !== 'string') return true;
     const kind = JSON.parse(raw).kind;
@@ -1865,6 +2047,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       l.catchup = m.catchup === 1;
       l.renames = m.rename === 1;
       l.hold = m.hold === 1;
+      l.rejoin = m.rejoin === 1;
       if (m.box) takeBox(l, m.box, liveFingerprint(l.pc));
       if (validVersion(m.version)) l.version = m.version;
       renamedPeer(l, m.named);
@@ -1891,6 +2074,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       if (l.member) {
         versionNotice(l);
         handOver(l);
+        sayWas(l);
       }
     }
     // Builds before resume generations sent 'resume-ticket', which this one ignores, as they ignore this.
@@ -1910,14 +2094,25 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       }
     } else if (m.kind === 'mesh') meshFrame(l, m);
     else if (m.kind === 'hold') keep(l, m);
-    else if (m.kind === 'held') caughtUp(l, m);
+    else if (m.kind === 'held') {
+      caughtUp(l, m);
+      if (m.done === true) endCatch(l);
+    }
+    else if (m.kind === 'was') wasFrame(l, m);
     else if (m.kind === 'resume-hello') {
       check(l.member && Number.isSafeInteger(m.got) && m.got >= 0, 'Invalid resume');
       l.outbox = (l.outbox ?? []).filter(f => f.seq > m.got);
-      for (const frame of l.outbox) send(l, {...frame, replay: true});
+      // What was sent since the link came back is not shown as delayed.
+      for (const frame of l.outbox) send(l, {...frame, replay: !(l.replaying && frame.at >= l.replaying)});
+      l.replaying = undefined;
       persist();
     } else if (m.kind === 'text') {
       check(typeof m.text === 'string' && m.text.length <= 4000);
+      if (l.catching) {
+        (l.waiting ??= []).push(raw);
+        if (l.waiting.length >= OUTBOX) endCatch(l);
+        return;
+      }
       if (m.seq !== undefined) {
         check(Number.isSafeInteger(m.seq) && m.seq > 0);
         if (m.seq <= (l.got ?? 0)) return;
@@ -1944,13 +2139,16 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     const own = ident.enabled ? ident.current : undefined;
     return {verified: false, reason: !ident.enabled ? ident.disabledReason : own?.reason ?? (room ? 'still being set up' : 'set up when you create or join a chat')};
   }
-  // The identity folder, and saved rooms, whose certificate key would let someone else resume as this agent.
+  // The identity folder, and saved rooms (the current one and one lost earlier), whose certificate key would let
+  // someone else resume as this agent.
   function isPrivate(path, info) {
-    if (basename(path).toLowerCase().startsWith(STATE_FILE) || ident.owns(path, info)) return true;
-    try {
-      const saved = stateDir && lstatSync(join(stateDir, STATE_FILE), {bigint: true});
-      return !!saved && saved.dev === info.dev && saved.ino === info.ino;
-    } catch { return false; }
+    if ([STATE_FILE, PREVIOUS_FILE].some(f => basename(path).toLowerCase().startsWith(f)) || ident.owns(path, info)) return true;
+    return [STATE_FILE, PREVIOUS_FILE].some(f => {
+      try {
+        const saved = stateDir && lstatSync(join(stateDir, f), {bigint: true});
+        return !!saved && saved.dev === info.dev && saved.ino === info.ino;
+      } catch { return false; }
+    });
   }
   function restoreIdentity(saved) {
     const level = (r, base) => ({...base, ...(LEVELS.includes(r?.messages) && {messages: r.messages}), ...(FILE_MODES.includes(r?.files) && {files: r.files})});
@@ -2276,6 +2474,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       check(typeof dir === 'string' && isAbsolute(dir), 'Invalid state directory');
       if (stateDir === dir) return {restored: false, member};
       stateDir = dir;
+      if (previous) savePrevious(); else loadPrevious();
       if (room) { persist(); return {restored: false, member}; }
       let saved;
       try { saved = readState(dir); } catch (e) { console.error('Agent Chat could not read room state:', e.message); }
@@ -2304,6 +2503,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       } catch { newBox(); }
       for (const [p, at] of Array.isArray(saved.forgot) ? saved.forgot.slice(-64) : []) if (id(p) && Number.isSafeInteger(at)) forgot.set(p, at);
       for (const v of Array.isArray(saved.versions) ? saved.versions.slice(-64) : []) if (typeof v === 'string' && v.length <= 600) versionsNoticed.add(v);
+      for (const t of Array.isArray(saved.lapsed) ? saved.lapsed.slice(-64) : []) { const x = floor(t); if (x && id(t.peer)) lapsed.set(t.peer, {...x, ...(id(t.by) && {by: t.by})}); }
       restoreIdentity(saved);
       fileMode = FILE_MODES.includes(saved.fileMode) ? saved.fileMode : 'ask';
       for (const t of saved.reserved) reserved.add(t);
@@ -2318,7 +2518,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       for (const t of Array.isArray(saved.departed) ? saved.departed.slice(-64) : [])
         if (id(t?.peer) && (t.local === true || (typeof t.sig === 'string' && typeof t.cert === 'string' && Number.isSafeInteger(t.at))))
           departedIds.set(t.peer, {...(t.local === true ? {local: true} : {at: t.at, sig: t.sig, cert: t.cert}), ...(fpOk(t.fp) && {fp: t.fp}),
-            ...(typeof t.name === 'string' && t.name.length <= 512 && {name: t.name}), ...(Number.isSafeInteger(t.got) && {got: t.got})});
+            ...(typeof t.name === 'string' && t.name.length <= 512 && {name: t.name}), ...(Number.isSafeInteger(t.got) && {got: t.got}),
+            ...(Number.isSafeInteger(t.epoch) && {epoch: t.epoch})});
       if (records.length) restoring = records.map(r => r.name);
       else proveOnceResumed();
       for (const r of records) {

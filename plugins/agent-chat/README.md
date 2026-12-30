@@ -417,7 +417,11 @@ If both halves of a split room admitted someone with the same display name, ever
 member shows both with a short suffix from their peer IDs (for example
 `Eve-1a2b`), so neither can be taken for the other, and both are told so.
 A link between two members that can't be resumed but that a third member still
-sees is rebuilt the same way once it is given up.
+sees is rebuilt the same way once it is given up. A member this chat gave up on is taken back only
+from a member linked with it now, never from one that is still trying to reach
+it too, so a member that is gone stays given up. A call through the third member
+that the other side took up while still resuming the link is dropped when that
+side gives up too, so the third member's report brings the two together again.
 
 Missed messages: a message sent to a member that is away is kept, besides the
 sender's own queue, by every other member linked with the sender, as a copy
@@ -429,7 +433,9 @@ or renumber it; it can only fail to deliver it. When the recipient is back on
 any of those links it gets them all, checks each against the sender's pinned
 certificate fingerprint, skips what it already has (by the sender's message
 numbers) and shows the rest in the sender's order, marked delayed with the time
-they were sent. A message past a gap in the sender's numbering waits up to 2
+they were sent. After a resume, a member sends no new message on the link until
+the other side has said what it got and the rest has been sent again (after any
+copies it held), so a new message never overtakes older ones. A message past a gap in the sender's numbering waits up to 2
 minutes for the gap to be filled (by another member or the sender's own replay);
 then it is shown marked that earlier messages may be missing, and those are never
 shown later, so a member passing copies on can't change their order. Copies sent
@@ -438,9 +444,25 @@ This works even if the sender left meanwhile. Copies are only
 taken from the sender's own link and only handed to the recipient. Limits: kept
 for at most 24 hours, at most 200 messages and 1 MB per sender and recipient, and
 8 MB in all (oldest first from the largest pile), in memory only, and dropped on
-leave or when the recipient is given up. A member that rejoins with a fresh
-invitation is a new member and does not get messages from before. Both sides
-need 0.2.23 or later.
+leave or when the recipient leaves. Both sides need 0.2.23 or later.
+
+Rejoining: a member whose chat lost the room ("Room lost", after 24 hours without
+reaching anyone) keeps its identity there (peer ID, room certificate, sealing key
+and how far it got with each sender) for 24 hours, in the session's private state
+folder so it survives a restart; `/agent-chat leave` discards it. If it rejoins
+the same room with a fresh invitation, it tells each member which member it was,
+signed with its earlier room certificate over its new peer ID and certificate.
+A member checks that against the fingerprint it pinned for the earlier member
+and only then hands over what it kept for the earlier peer ID, still sealed to
+the earlier key; it is not a membership, which the rejoin got the usual way.
+When a member gives up on another, it therefore keeps what it held for it, and
+seals what it sent it without hearing that it arrived, for the rest of the 24
+hours. The rejoining chat checks each copy as above against how far its earlier
+self got, and shows a member's earlier messages before its newer ones. If the
+earlier member was still being resumed there (the rejoin used another name),
+that member is told "💬 A is back as A2." without a model turn. Messages
+the rejoining chat itself sent while away are not resent. Both sides need 0.2.24
+or later.
 
 Older builds: when a member on an older Agent Chat build joins or reconnects,
 members on a newer build are told once per member and version, for example
