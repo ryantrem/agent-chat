@@ -4,6 +4,15 @@ import dgram from 'node:dgram';
 
 export const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 export const until = async (ok, what, ms = 20000) => { for (const end = Date.now() + ms; !ok(); await sleep(100)) assert.ok(Date.now() < end, what); };
+// Reads until an event that matches arrives, and returns it. Waiting for any unread event and then expecting this one
+// in a single read races with other events (a reconnect notice, say) that can come first.
+export async function heard(chat, match, what, ms = 20000) {
+  for (const end = Date.now() + ms; ; await sleep(100)) {
+    const found = (await chat.read({})).events.find(match);
+    if (found) return found;
+    assert.ok(Date.now() < end, what);
+  }
+}
 
 // Drops every UDP send between the port pairs of the given members' links: those links fail, the rest keep working,
 // and a new link that happens to reuse one of their ports is not caught by the cut.

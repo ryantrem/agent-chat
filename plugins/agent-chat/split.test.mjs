@@ -7,7 +7,7 @@ process.env.AGENT_CHAT_UPNP = '0';
 process.env.AGENT_CHAT_TEST_RESUME_MS = '40000,1500';
 process.env.AGENT_CHAT_TEST_SCHEDULE = '{"dense":3000,"open":4000,"steps":[[null,10000]]}';
 process.env.AGENT_CHAT_UDP_PORTS = '44000-44063';
-const { cutter, room, sees, until } = await import('./testnet.mjs');
+const { cutter, heard, room, sees, until } = await import('./testnet.mjs');
 const { createChat } = await import('./chat.mjs');
 
 // Two home machines and two cloud PCs: each half loses the other at once and no member bridges them. Each half
@@ -30,8 +30,8 @@ test('a room split 2+2 heals into one room of four', {timeout: 120000}, async ()
     await until(() => chats.every(x => x.status().peers.filter(p => p.member && p.direct && !p.reconnecting).length === 3), 'one room of four again', 25000);
     for (const x of chats) await x.read({});
     await a.send({to: '@everyone', text: 'whole again'});
-    await until(() => d.status().unread >= 1 && c.status().unread >= 1, 'the other half gets the message');
-    assert.ok((await d.read({})).events.some(e => e.text === 'whole again'));
+    await heard(d, e => e.text === 'whole again', 'the other half gets the message');
+    await heard(c, e => e.text === 'whole again', 'the other half gets the message');
   } finally {
     net.undo();
     await Promise.allSettled(chats.map(x => x.leave()));

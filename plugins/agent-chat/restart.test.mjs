@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { heard } from './testnet.mjs';
 
 process.env.AGENT_CHAT_LAN_ONLY = '1';
 process.env.AGENT_CHAT_UPNP = '0';
@@ -192,8 +193,7 @@ if (process.argv[2] === 'participant') {
         console.error(`round ${round} reconnected in`, Date.now() - restarted, 'ms');
         assert.ok(Date.now() - restarted < 25000, `round ${round} took ${Date.now() - restarted} ms`);
         await b.call('send', {to: '@A', text: `round ${round}`});
-        await until(() => a.status().unread, `round ${round} message`);
-        assert.ok((await a.read({})).events.some(e => e.text === `round ${round}`));
+        await heard(a, e => e.text === `round ${round}`, `round ${round} message`);
       }
     } finally {
       for (const p of all) p.child.kill('SIGKILL');
@@ -240,8 +240,7 @@ if (process.argv[2] === 'participant') {
         console.error('final restart reconnected in', Date.now() - restarted, 'ms');
         assert.ok(Date.now() - restarted < 25000, `final restart took ${Date.now() - restarted} ms`);
         await b.call('send', {to: '@A', text: 'still here'});
-        await until(() => a.status().unread, 'message after the restarts');
-        assert.ok((await a.read({})).events.some(e => e.text === 'still here'));
+        await heard(a, e => e.text === 'still here', 'message after the restarts');
       }
     } finally {
       for (const p of all) p.child.kill('SIGKILL');
@@ -295,8 +294,7 @@ if (process.argv[2] === 'participant') {
         a.status().peers.some(p => p.name === 'B' && p.direct && !p.reconnecting), 'reconnected through the observed address', 60000);
       console.error('reconnected through the observed address in', Date.now() - restarted, 'ms');
       await b2.call('send', {to: '@A', text: 'via seen'});
-      await until(() => a.status().unread, 'message after the restart');
-      assert.ok((await a.read({})).events.some(e => e.text === 'via seen'));
+      await heard(a, e => e.text === 'via seen', 'message after the restart');
     } finally {
       delete process.env.AGENT_CHAT_TEST_UNREACHABLE_TICKET;
       b.child.kill('SIGKILL');

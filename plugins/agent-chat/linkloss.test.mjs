@@ -11,6 +11,7 @@ process.env.AGENT_CHAT_UDP_PORTS = '42800-42863';
 const { createChat } = await import('./chat.mjs');
 const { claimPort } = await import('./udpports.mjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const { heard } = await import('./testnet.mjs');
 const until = async (ok, what, ms = 20000) => { for (const end = Date.now() + ms; !ok(); await sleep(100)) assert.ok(Date.now() < end, what); };
 
 // Two members in this process; every UDP send is dropped while blocked, like a Wi-Fi roam or VPN toggle.
@@ -47,8 +48,7 @@ test('a 10 s network outage does not remove a member', {timeout: 60000}, async (
     assert.deepEqual(taken, [], 'the ports stay held through the resume');
     assert.equal(b.status().member, true);
     await a.send({text: 'after the outage'});
-    await until(() => b.status().unread >= 2, 'the message arrives');
-    assert.ok((await b.read({})).events.some(e => e.text === 'after the outage'));
+    await heard(b, e => e.text === 'after the outage', 'the message arrives');
   } finally {
     over = true;
     await taking;

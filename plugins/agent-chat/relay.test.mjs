@@ -9,7 +9,7 @@ process.env.AGENT_CHAT_TEST_SCHEDULE = '{"dense":3000,"open":4000,"steps":[[null
 // link can only resume with the current addresses another member relays.
 process.env.AGENT_CHAT_TEST_UNREACHABLE_TICKET = '2';
 process.env.AGENT_CHAT_UDP_PORTS = '42900-42963';
-const { cutter, room, sees, until } = await import('./testnet.mjs');
+const { cutter, heard, room, sees, until } = await import('./testnet.mjs');
 
 test('a third member relays a signed call, so a link whose addresses changed comes back', {timeout: 90000}, async () => {
   const net = cutter();
@@ -25,8 +25,7 @@ test('a third member relays a signed call, so a link whose addresses changed com
     await a.read({});
     await b.read({});
     await a.send({to: '@B', text: 'direct again'});
-    await until(() => b.status().unread >= 1, 'the message arrives');
-    assert.ok((await b.read({})).events.some(e => e.text === 'direct again'));
+    await heard(b, e => e.text === 'direct again', 'the message arrives');
   } finally {
     net.undo();
     await Promise.allSettled(chats.map(x => x.leave()));

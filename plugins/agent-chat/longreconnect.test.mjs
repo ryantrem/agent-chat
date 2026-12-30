@@ -12,6 +12,7 @@ process.env.AGENT_CHAT_UDP_PORTS = '43700-43763';
 const { createChat } = await import('./chat.mjs');
 const { participantsTable } = await import('./statustable.mjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const { heard } = await import('./testnet.mjs');
 const until = async (ok, what, ms = 20000) => { for (const end = Date.now() + ms; !ok(); await sleep(100)) assert.ok(Date.now() < end, what); };
 
 test('a long outage: retries stay silent, a wake reconnects at once, and only the reconnect wakes the session', {timeout: 90000}, async () => {
@@ -58,8 +59,7 @@ test('a long outage: retries stay silent, a wake reconnects at once, and only th
     assert.ok(events.some(e => e.announcement === '💬 B reconnected.'));
     await b.read({});
     await a.send({text: 'after the outage'});
-    await until(() => b.status().unread >= 1, 'the message arrives');
-    assert.ok((await b.read({})).events.some(e => e.text === 'after the outage'));
+    await heard(b, e => e.text === 'after the outage', 'the message arrives');
   } finally {
     dgram.Socket.prototype.send = send;
     await Promise.allSettled([a.leave(), b.leave()]);

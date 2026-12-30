@@ -7,7 +7,7 @@ process.env.AGENT_CHAT_UPNP = '0';
 process.env.AGENT_CHAT_TEST_RESUME_MS = '120000,1500';
 process.env.AGENT_CHAT_TEST_SCHEDULE = '{"dense":3000,"open":4000,"steps":[[null,10000]]}';
 process.env.AGENT_CHAT_UDP_PORTS = '44200-44327';
-const { cutter, room, sees, until } = await import('./testnet.mjs');
+const { cutter, heard, room, sees, until } = await import('./testnet.mjs');
 const { createChat } = await import('./chat.mjs');
 const { RTCDataChannel } = await import('werift');
 
@@ -39,12 +39,10 @@ test('a member admitted while another is away links with it directly once it is 
     net.restore();
     await until(() => sees(a, 'D', 'direct') && sees(d, 'A', 'direct'), 'A and D linked directly', 60000);
     await until(() => chats.every(x => direct(x).length === 3), 'one room of four', 30000);
-    await until(() => a.status().unread && d.status().unread, 'both told', 10000);
-    assert.ok((await a.read({})).events.some(e => e.joined === 'D'), 'A hears that D joined');
-    assert.ok((await d.read({})).events.some(e => e.announcement === '💬 A reconnected.'), 'D hears that A is back');
+    await heard(a, e => e.joined === 'D', 'A hears that D joined', 10000);
+    await heard(d, e => e.announcement === '💬 A reconnected.', 'D hears that A is back', 10000);
     await a.send({to: '@D', text: 'hello newcomer'});
-    await until(() => d.status().unread, 'the message arrives');
-    assert.ok((await d.read({})).events.some(e => e.text === 'hello newcomer' && e.from === 'A'));
+    await heard(d, e => e.text === 'hello newcomer' && e.from === 'A', 'the message arrives');
   } finally {
     net.undo();
     await Promise.allSettled(chats.map(x => x.leave()));
@@ -78,8 +76,7 @@ test('the same name admitted in both halves of a split room is told apart the sa
       for (const p of s.peers.filter(p => expected[p.peer])) assert.equal(p.name, expected[p.peer], `${s.name} names ${p.peer}`);
     }
     for (const renamed of [e1, e2]) {
-      await until(() => renamed.status().unread, 'each Eve is told');
-      assert.ok((await renamed.read({})).events.some(e => e.status === 'Display name changed'));
+      await heard(renamed, e => e.status === 'Display name changed', 'each Eve is told');
     }
   } finally {
     net.undo();
@@ -101,12 +98,10 @@ test('a participant renames itself; a name in use or invalid is refused, and the
     assert.deepEqual([done.name, done.previous], ['Zed', 'A']);
     await until(() => sees(b, 'Zed', 'direct') && sees(c, 'Zed', 'direct'), 'everyone sees the new name');
     for (const x of [b, c]) {
-      await until(() => x.status().unread, 'told');
-      assert.ok((await x.read({})).events.some(e => e.status === 'Display name changed' && e.announcement === '💬 A is now Zed'));
+      await heard(x, e => e.status === 'Display name changed' && e.announcement === '💬 A is now Zed', 'told');
     }
     await b.send({to: '@Zed', text: 'hi Zed'});
-    await until(() => a.status().unread, 'message to the new name');
-    assert.ok((await a.read({})).events.some(e => e.text === 'hi Zed'));
+    await heard(a, e => e.text === 'hi Zed', 'message to the new name');
     // Nobody holds A any more, so another participant may take it.
     await c.rename({name: 'A'});
     await until(() => sees(a, 'A', 'direct') && sees(b, 'A', 'direct'), 'C is now A');
@@ -134,8 +129,7 @@ test('a member away during a rename sees the new name once back, and a newcomer 
     assert.ok(!d.status().peers.some(p => p.name === 'A'));
     net.restore();
     await until(() => sees(c, 'Zed', 'direct') && sees(a, 'C', 'direct'), 'C is back and sees the new name', 60000);
-    await until(() => c.status().unread, 'C is told');
-    assert.ok((await c.read({})).events.some(e => e.status === 'Display name changed' && e.announcement === '💬 A is now Zed'));
+    await heard(c, e => e.status === 'Display name changed' && e.announcement === '💬 A is now Zed', 'C is told');
   } finally {
     net.undo();
     await Promise.allSettled(chats.map(x => x.leave()));
