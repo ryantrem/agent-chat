@@ -97,8 +97,12 @@ async function syncMembership(status) {
     }
   } catch (e) { console.error('Agent Chat could not record membership:', e.message); }
 }
+// The extension's own checks. Marked so the server keeps one-time notices, like a join after accept, for the agent's calls.
+function internalStatus(options) {
+  return client.callTool({name: 'agent_chat_status', arguments: {}, _meta: {'agent-chat/internal': true}}, undefined, options);
+}
 async function refreshMembership() {
-  const result = await client.callTool({name: 'agent_chat_status', arguments: {}});
+  const result = await internalStatus();
   if (!result.isError) await syncMembership(JSON.parse(result.content[0].text));
 }
 function sessionRoots() {
@@ -224,7 +228,7 @@ async function onPromptSubmitted({prompt} = {}) {
   try {
     await ready;
     if (connectionError) return;
-    const status = await client.callTool({name: 'agent_chat_status', arguments: {}}, undefined, {timeout: 5000});
+    const status = await internalStatus({timeout: 5000});
     if (status.isError) return;
     unread = JSON.parse(status.content[0].text).unread;
   } catch (e) { console.error('Agent Chat could not check a wake:', e.message); return; }
@@ -253,7 +257,7 @@ function scheduleWake(grace = 250) {
       // Armed first, so a failed or slow inbox check is retried.
       armRecheck();
       // An explicit read or leave can drain the inbox during the debounce.
-      const status = await client.callTool({name: 'agent_chat_status', arguments: {}}, undefined, {timeout: WAKE_STEP_MS});
+      const status = await internalStatus({timeout: WAKE_STEP_MS});
       if (status.isError) throw Error('Could not check Agent Chat inbox');
       const current = JSON.parse(status.content[0].text);
       // Keep-alive bookkeeping never delays or blocks a wake.
@@ -396,7 +400,7 @@ definitions.push({
     if (state === 'on' && connectionError) return failure(connectionError);
     try {
       const result = await waiting.set(state, async () => {
-        const status = await client.callTool({name: 'agent_chat_status', arguments: {}});
+        const status = await internalStatus();
         if (status.isError) throw Error('Could not check the current Agent Chat room.');
         return JSON.parse(status.content[0].text).member;
       });
@@ -450,7 +454,7 @@ async function reportLostRoom(root) {
     let delivered = false;
     try {
       // A room created or joined since the loss supersedes the notice.
-      const status = await client.callTool({name: 'agent_chat_status', arguments: {}});
+      const status = await internalStatus();
       if (!status.isError && JSON.parse(status.content[0].text).member) {
         await clearLost(root);
         return;

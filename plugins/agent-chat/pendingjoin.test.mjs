@@ -77,6 +77,14 @@ test('an unadmitted join reports failure, is not membership and can be retried w
     // Both sides get the Participants and Your permissions tables of /agent-chat status, without the pending
     // invitation the host still has or connection details, then the message examples.
     const sections = text => text.split('\n\n').filter(p => p.startsWith('### ')).map(p => p.split('\n')[0]);
+    // The extension's own inbox checks, as on a wake, run before the agent's status check and see the guest
+    // already directly connected. They must not use up the join notice meant for the agent.
+    await until(async () => {
+      const result = await host.client.callTool({name: 'agent_chat_status', arguments: {}, _meta: {'agent-chat/internal': true}});
+      const data = JSON.parse(result.content[0].text);
+      assert.equal(data.nextStep, undefined, 'internal checks get no guidance');
+      return data.peers.some(p => p.name === 'Guest' && p.member && p.direct);
+    }, 'guest directly connected, seen by the extension');
     // The inviter checks status after accept, as the skill says: that check gets the tables, once.
     let hostNotice;
     await until(async () => (hostNotice = (await call(host, 'status')).nextStep ?? '').startsWith('💬 Guest joined the chat.'), 'inviter join notice');

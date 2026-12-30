@@ -388,7 +388,8 @@ async function attach(transport, persistent, socket) {
         const owed = takeOwedHint();
         if (owed) result.events.push({status: 'Firewall check', announcement: `💬${owed}`});
       }
-      result.nextStep = guidance(action, result, args);
+      // The extension's own status checks get no guidance, which would use up notices meant for the agent.
+      if (!params._meta?.['agent-chat/internal']) result.nextStep = guidance(action, result, args);
       return {content: [{type: 'text', text: JSON.stringify(result)}]};
     } catch (e) {
       if (params.name === 'agent_chat_file' && e.code === 'ENOENT')
