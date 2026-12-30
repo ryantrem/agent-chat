@@ -117,6 +117,15 @@ function agentName(value) {
     'Use a display name of 1-48 characters starting with a letter, number or emoji; spaces, dots, underscores and hyphens allowed');
   return name;
 }
+// The form of a suffix given to tell two same-name members apart (see resolveNames). No one may choose it, on
+// create, join or rename, so a chosen name can never pose as someone's suffixed name.
+const suffixForm = value => /-(?:[0-9a-f]{4}|[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(value);
+// A display name this chat's user chooses: on create, join and rename alike.
+function chosenName(value) {
+  const name = agentName(value);
+  check(!suffixForm(name), 'Names ending in a hyphen and 4 or 8 hex digits are kept for telling two participants with the same name apart. Choose another name.');
+  return name;
+}
 const key = name => agentName(name).replace(/[\uFE0E\uFE0F]/gu, '').toUpperCase();
 // The name without emoji, for @shorthand; undefined when that is not itself a valid name (e.g. `🔵-Alice` leaves
 // `-Alice`), so it simply never matches instead of failing other recipients.
@@ -344,8 +353,6 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       identity: (ident.enabled && statement) || null, ...(isMine(ownerOf(l)) && {about}), ...(nameSeq && certificate && {named: namedStatement()})};
   }
   // A rename, signed with this chat's room certificate: the chosen name (before any suffix) and its number.
-  // The form of a suffix given to tell two same-name members apart, which no one may choose by renaming.
-  const suffixForm = value => /-(?:[0-9a-f]{4}|[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.test(value);
   const nameBody = (peer, value, seq) => JSON.stringify(['name', 1, room, peer, value, seq]);
   function namedStatement() {
     const value = myClaim ?? name;
@@ -358,8 +365,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       n.sig.length > 200 || typeof n.cert !== 'string' || n.cert.length > 4000) return;
     let value;
     try {
-      value = agentName(n.name);
-      if (suffixForm(value)) return;
+      value = chosenName(n.name);
       const cert = new X509Certificate(n.cert);
       if (cert.fingerprint256 !== liveFingerprint(l.pc) || !verify('sha256', Buffer.from(nameBody(l.peer, value, n.seq)), cert.publicKey, Buffer.from(n.sig, 'base64'))) return;
     } catch { return; }
@@ -809,7 +815,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     for (const e of m.members) {
       if (!e || !id(e.peer) || e.peer === me || e.peer === l.peer || !fpOk(e.fp)) continue;
       let claimed;
-      try { claimed = agentName(e.name); } catch { continue; }
+      try { claimed = chosenName(e.name); } catch { continue; }
       const known = find(e.peer) ?? away.get(e.peer);
       if (known) {
         // The member is back on the sender's side: try now instead of at the next slot.
@@ -1501,7 +1507,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     if (m.kind === 'prepare') {
       check(l.member && id(m.guest));
       const guestName = agentName(m.name);
-      const nameHeld = held().has(tag(guestName));
+      const nameHeld = held().has(tag(guestName)) || suffixForm(guestName);
       if (m.guest === me || find(m.guest) || away.has(m.guest) || nameHeld || places() >= 7)
         return send(l, {kind: 'reject', tx: m.tx, ...(nameHeld && {held: true})});
       if (admission) return send(l, {kind: 'reject', tx: m.tx, busy: true, round: m.round});
@@ -1868,7 +1874,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     create(args) {
       check(!member, alreadyMember);
       check(!room, `A join to the chat with ${admission?.inviterName ?? 'another participant'} is still pending. Wait for it to finish or fail, or run \`/agent-chat leave\` to cancel it, then create a chat.`);
-      name = agentName(args.name);
+      name = chosenName(args.name);
       permission = 'chat';
       fileMode = 'ask';
       lastFailure = undefined;
@@ -1912,9 +1918,8 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     async rename({name: requested}) {
       check(member, 'Not in a chat. Run `/agent-chat create` or `/agent-chat join` first.');
       check(!admission, 'Someone is joining right now. Try again when that finishes.');
-      const value = agentName(requested);
+      const value = chosenName(requested);
       check(tag(value) !== tag(myClaim ?? name), `Your display name is already ${name}.`);
-      check(!suffixForm(value), 'Names ending in a hyphen and 4 or 8 hex digits are kept for telling two participants with the same name apart. Choose another name.');
       const others = [...live(), ...away.values()];
       check(!others.some(l => [l.name, claimedOf(l)].some(v => v && tag(v) === tag(value))), inUse);
       const old = others.filter(l => !l.unlinked && !l.renames).map(l => l.name);
@@ -1934,7 +1939,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     },
     async join({offer, name: requested}) {
       check(!member, alreadyMember);
-      const localName = agentName(requested);
+      const localName = chosenName(requested);
       const data = decode(offer);
       if (data.deadline !== undefined) {
         check(Number.isSafeInteger(data.deadline) && data.deadline > 0 && data.deadline <= Date.now() + lifetime + 5000,

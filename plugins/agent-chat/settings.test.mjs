@@ -24,6 +24,12 @@ test('create and join use the defaults; only permissions changes them, shown to 
     assert.deepEqual([created.permission, created.fileMode], ['chat', 'ask'], 'create uses the defaults');
     assert.deepEqual(a.permissions({}).mine, {messages: 'full', files: 'auto', login: undefined}, 'own agents: full and auto');
     assert.throws(() => b.permissions({files: 'auto'}), /Not in a chat/);
+    // The suffix form is kept for telling same-name members apart, on create and join as on rename.
+    const suffix = /kept for telling two participants/;
+    assert.throws(() => createChat(() => {}, async () => true).create({name: 'Eve-1a2b'}), suffix);
+    const {offer: spare} = await a.invite({});
+    await assert.rejects(async () => c.join({name: 'Eve-1A2B3C4D', offer: spare}), suffix);
+    await a.cancel({});
     const admit = async (chat, name) => {
       const {offer} = await a.invite({});
       const {answer} = await chat.join({name, offer});

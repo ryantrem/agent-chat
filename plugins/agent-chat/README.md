@@ -526,8 +526,8 @@ newcomer sees the current name. Your old name is then free for anyone, as after 
 leave. If, after a split, the new name turns out to be one another member chose (on
 joining or by renaming) while apart, both get a suffix, as for two same-name joins. A
 name can never take a suffixed name already shown for someone else: it gets a suffix
-itself instead, and a rename to a name in that suffix form (ending in a hyphen and 4
-or 8 hex digits) is refused. Only you can rename yourself; a peer
+itself instead. A name in that suffix form (ending in a hyphen and 4 or 8 hex digits)
+is refused on create, join and rename alike. Only you can rename yourself; a peer
 cannot ask your agent to do it.
 After `message` or `file`, `@Bob` is the recipient, not your display name.
 Replace invite and response placeholders with complete tokens. Create and invite on one side,
