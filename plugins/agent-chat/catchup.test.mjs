@@ -9,6 +9,7 @@ process.env.AGENT_CHAT_TEST_SCHEDULE = '{"dense":3000,"open":4000,"steps":[[null
 process.env.AGENT_CHAT_UDP_PORTS = '44200-44327';
 const { cutter, room, sees, until } = await import('./testnet.mjs');
 const { createChat } = await import('./chat.mjs');
+const { RTCDataChannel } = await import('werift');
 
 async function admit(inviter, name) {
   const guest = createChat(() => {}, async () => true);
@@ -190,6 +191,38 @@ test('a rename to a name a newcomer took in the other half of a split: both are 
     for (const x of [c, e]) assert.ok((await x.read({})).events.some(v => v.status === 'Display name changed' && !v.peer), 'each is told');
   } finally {
     net.undo();
+    await Promise.allSettled(chats.map(x => x.leave()));
+  }
+});
+
+// The newcomer commits as soon as the inviter tells it to, then tells its links who it is linked with. Under load
+// that reached a member before the inviter's own commit did, on another channel; the member rejected it, closed its
+// link to the newcomer and never finished the admission (the identity test's intermittent 'Replayer joined').
+test('what a newcomer sends right after it is admitted waits for each member’s own commit', {timeout: 60000}, async () => {
+  const dcSend = RTCDataChannel.prototype.send;
+  let chats = [], held = false;
+  try {
+    chats = await room(['A', 'B']);
+    const [a, b] = chats;
+    // The inviter's first commit goes to its existing member B; hold just that one back.
+    RTCDataChannel.prototype.send = function (data) {
+      if (!held && typeof data === 'string' && data.includes('"kind":"commit"')) {
+        held = true;
+        setTimeout(() => dcSend.call(this, data), 1500);
+        return;
+      }
+      return dcSend.call(this, data);
+    };
+    const events = [];
+    const c = await admit(a, 'C');
+    chats.push(c);
+    assert.ok(held, 'the commit to B was held back');
+    await until(() => chats.every(x => direct(x).length === 2), 'all three linked', 5000);
+    for (const e of (await b.read({})).events) events.push(e);
+    assert.ok(events.some(e => e.joined === 'C'), 'B saw C join');
+    assert.ok(!b.status().peers.some(p => p.reconnecting || p.resuming), 'nothing to reconnect');
+  } finally {
+    RTCDataChannel.prototype.send = dcSend;
     await Promise.allSettled(chats.map(x => x.leave()));
   }
 });

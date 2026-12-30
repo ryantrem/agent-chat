@@ -1613,11 +1613,20 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
       if (links.has(target)) send(l, {kind: initiator ? 'offer' : 'answer', tx, to: m.peer, sdp});
     }).catch(() => close(target, 'Direct mesh signaling failed'));
   }
+  // Frames only a member sends: data, and what a member sends once admitted (its members, catch-up signaling, relayed
+  // calls). The inviter's members for its guest come before the commit on purpose and are taken at once.
+  const MEMBER_KINDS = ['text', 'file', 'end', 'stream-offer', 'resume-seed', 'members', 'mesh', 'relay', 'resume-hello'];
+  function early(l, raw) {
+    if (typeof raw !== 'string') return true;
+    const kind = JSON.parse(raw).kind;
+    return MEMBER_KINDS.includes(kind) && !(kind === 'members' && admission?.guest === me && l.peer === admission.inviter);
+  }
   function receive(l, raw) {
     const sender = {from: l.name, fromId: l.peer};
-    if (!l.member && (typeof raw !== 'string' || ['text', 'file', 'end', 'stream-offer', 'resume-seed'].includes(JSON.parse(raw).kind))) {
+    if (!l.member && early(l, raw)) {
       check(admission && l.tx === admission.tx && l.open);
-      // Commit frames arrive on separate channels; preserve ordered early data until local commit.
+      // Commit frames arrive on separate channels, so a newcomer (or a member that already committed) can send what
+      // only a member may send before this chat's own commit: keep it, in order, until then.
       l.early ??= [];
       check(l.early.length < 150, 'Too much data before admission');
       l.early.push(raw);
