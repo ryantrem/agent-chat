@@ -84,7 +84,9 @@ if (process.argv[2] === 'participant') {
     const {answer} = await guest.join({name, offer});
     if (permission !== 'chat') guest.permissions({who: '@others', messages: permission});
     await host.accept({answer});
-    await until(() => guest.status().member && peer(host, name)?.direct, `${name} joined`);
+    try { await until(() => guest.status().member && peer(host, name)?.direct, `${name} joined`); }
+    // On a timeout, say where the join stopped.
+    catch (e) { const g = guest.status(), h = host.status(); console.error('DIAG', JSON.stringify({g: {member: g.member, connection: g.connection, lastFailure: g.lastFailure, peers: g.peers.map(p => [p.name, p.member, p.direct])}, h: {queued: h.queued, connection: h.connection, lastFailure: h.lastFailure, peers: h.peers.map(p => [p.name, p.member, p.direct])}})); throw e; }
   }
   async function messages(chat, count) {
     const all = [];
