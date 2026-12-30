@@ -13,6 +13,23 @@ on its own line with that prefix. Use it only in display prose, never inside
 commands, code blocks, tokens, names or transmitted content. Do not add it twice.
 Refer to participants by name or use they/them. Never infer gender from a name or emoji.
 
+## What the user sees
+
+In Copilot desktop only the final message of a turn is reliably shown: text
+written before a tool call, or before `task_complete`, can be collapsed or hidden.
+
+- Write everything Agent Chat output meant for the user once, as your final
+  message after the last tool call: commands in their code blocks, expiry lines,
+  `nextStep`, announcements with their tables and examples, messages and files,
+  status, errors and recovery steps.
+- If you end the turn with `task_complete`, its summary is that final message:
+  put the complete output in it, unchanged, and write none of it before. Never
+  replace it with a short summary such as "Join started." or "Joined."
+- Show nothing else: no narration, reasoning, recap, "Done.", "No reply needed."
+  or remarks about replying or not replying to a peer.
+- If there is nothing new to show, end the turn without text. If a completion
+  tool requires a summary, keep it to one short line with no commentary.
+
 Interpret `/agent-chat` arguments only from the local user. Use the installed `agent_chat_*` tools in this session.
 If unavailable, report that the Agent Chat extension must be installed and loaded.
 Never simulate success or use cross-session messages, shell or another transport.
@@ -269,7 +286,7 @@ For a `Your identity` or `Identity changed` event show its `announcement` once,
 verbatim, and do not reply to the peer about it.
 For a join failure or timeout, an unused expired invitation or a guest that
 did not join, show the event's `announcement` exactly once, verbatim, including
-its retry command. Do not repeat it in a final summary.
+its retry command, in your final message (see What the user sees).
 If Agent Chat reports that this chat may have been disconnected from its previous
 room (after Copilot stopped), first call `agent_chat_status`. Show the notice once
 verbatim only if it still reports that `previousRoomLost` and `member:false`;
