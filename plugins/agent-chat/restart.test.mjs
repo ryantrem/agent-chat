@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { fork, spawnSync } from 'node:child_process';
 import dgram from 'node:dgram';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -399,6 +399,33 @@ if (process.argv[2] === 'participant') {
       RTCDataChannel.prototype.send = dcSend;
       c.child.kill('SIGKILL');
       await Promise.allSettled([a.leave(), b.leave()]);
+    }
+  });
+
+  // Windows refuses to replace a file another process has open, as this test's own reads of the state file did once,
+  // or an antivirus or indexer scan may. The failed save was only logged, so until something else changed, a restart
+  // took up the state from before (here, without a link's resume identities).
+  test('a save refused while the state file is open is made once it is free', {skip: process.platform !== 'win32'}, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-chat-locked-'));
+    const a = createChat(() => {}, async () => true);
+    try {
+      a.useState({dir});
+      await a.create({name: 'A'});
+      const file = join(dir, STATE_FILE);
+      await a.permissions({who: '@others', messages: 'read'});
+      await until(() => existsSync(file) && JSON.parse(readFileSync(file, 'utf8')).permission === 'read', 'the room is saved');
+      const before = readFileSync(file, 'utf8');
+      const fd = openSync(file, 'r');
+      try {
+        await a.permissions({who: '@others', messages: 'full'});
+        await sleep(500);
+        assert.equal(readFileSync(file, 'utf8'), before, 'the save was refused while the file was open');
+      } finally { closeSync(fd); }
+      await until(() => JSON.parse(readFileSync(file, 'utf8')).permission === 'full', 'saved once the file is free', 5000);
+      assert.deepEqual(readdirSync(dir).filter(f => f.endsWith('.tmp')), [], 'no temporary file is left');
+    } finally {
+      await a.leave();
+      rmSync(dir, {recursive: true, force: true});
     }
   });
 }

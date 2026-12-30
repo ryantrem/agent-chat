@@ -212,7 +212,8 @@ export function writeState(dir, state, name = STATE_FILE) {
   const file = join(dir, name), temp = `${file}.${process.pid}.tmp`;
   const fd = openSync(temp, 'w', 0o600);
   try { writeSync(fd, JSON.stringify(state)); fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(temp, file);
+  try { renameSync(temp, file); }
+  catch (e) { rmSync(temp, {force: true}); throw e; }
 }
 export function readState(dir, name = STATE_FILE) {
   try { return JSON.parse(readFileSync(join(dir, name), 'utf8')); }

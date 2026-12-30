@@ -360,7 +360,10 @@ an hourly managed-settings refresh. It kills the extension process and everythin
 it started, so no helper process can keep the room open. Instead, Agent Chat keeps
 the room in the chat's own session state directory (`agent-chat-room-v1.json`,
 private to your account: room, names, the unread inbox, unacknowledged messages
-a per-room DTLS certificate, and permission settings with the proofs behind them). The restarted extension reloads it and
+a per-room DTLS certificate, and permission settings with the proofs behind them).
+If Windows refuses to replace the file because another program has it open (an
+antivirus or indexer scan, say), the save is tried again until it succeeds, so a
+restart never takes up older state. The restarted extension reloads it and
 reconnects each direct link on the same UDP port with connection identities the
 two members agreed over the old encrypted link, pinned by certificate
 fingerprint. No invitation and no notice are needed; the reconnect

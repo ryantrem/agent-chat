@@ -340,7 +340,7 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
   const holding = new Map(), versionsNoticed = new Set();
   // How many times this chat renamed itself in this room; a peer takes a signed rename only if it is newer.
   let nameSeq = 0;
-  let stateDir, certificate, certificateSaved, certifying, saveTimer, restoring, leaving = false;
+  let stateDir, certificate, certificateSaved, certifying, saveTimer, previousTimer, saveFailures = 0, previousFailures = 0, restoring, leaving = false;
   let fileMode = 'ask';
   let room, name, permission, admission, lastFailure, member = false, dropped = 0, serial = 0;
   // Whose agents get which settings. `permission` and `fileMode` are for everyone else (chat and ask in each new room);
@@ -603,7 +603,14 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
         ...(boxKey && {box: {key: boxKey.saved, pub: boxKey.pub}}), versions: [...versionsNoticed].slice(-64), forgot: [...forgot].slice(-64),
         lapsed: [...lapsed].slice(-64).map(([peer, t]) => ({peer, ...t})),
         departed: [...departedIds].filter(([, t]) => !t.pending).slice(-64).map(([peer, t]) => ({peer, ...t}))});
-    } catch (e) { console.error('Agent Chat could not save room state:', e.message); }
+    } catch (e) {
+      console.error('Agent Chat could not save room state:', e.message);
+      // Windows refuses to replace a file another process has open (an antivirus or indexer scan, say). Nothing else
+      // may change for a long time, so try again: a restart would otherwise take up the state from before.
+      if (saveTimer === undefined) (saveTimer = setTimeout(saveNow, Math.min(250 * 2 ** saveFailures++, 30000))).unref?.();
+      return;
+    }
+    saveFailures = 0;
   }
   function persist() {
     share();
@@ -1304,9 +1311,17 @@ export function createChat(notify, confirmFile, sessionRoot, ident = noIdentity(
     try {
       writeState(stateDir, {v: 1, room: previous.room, peer: previous.peer, at: previous.at, certificate: previous.certSaved,
         box: {key: previous.box.saved, pub: previous.box.pub}, senders: [...previous.senders].slice(-128).map(([peer, t]) => ({peer, ...t}))}, PREVIOUS_FILE);
-    } catch (e) { console.error('Agent Chat could not save the earlier room\'s identity:', e.message); }
+    } catch (e) {
+      console.error('Agent Chat could not save the earlier room\'s identity:', e.message);
+      // As for the room state (see saveNow).
+      clearTimeout(previousTimer);
+      (previousTimer = setTimeout(savePrevious, Math.min(250 * 2 ** previousFailures++, 30000))).unref?.();
+      return;
+    }
+    previousFailures = 0;
   }
   function forgetPrevious() {
+    clearTimeout(previousTimer);
     previous = undefined;
     if (stateDir) try { clearState(stateDir, PREVIOUS_FILE); } catch {}
   }
